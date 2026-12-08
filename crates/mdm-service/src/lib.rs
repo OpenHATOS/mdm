@@ -26,6 +26,7 @@ pub mod repo_audit;
 pub mod secrets;
 pub mod storage;
 pub mod storage_provider;
+pub mod updates_auto_provider;
 pub mod usb_provider;
 
 use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
@@ -266,6 +267,7 @@ impl ServiceState {
         check_engine.register(Arc::new(dns_trust_provider::DnsTrustCheckProvider));
         check_engine.register(Arc::new(browser_provider::BrowserCheckProvider));
         check_engine.register(Arc::new(accounts_provider::AccountsCheckProvider));
+        check_engine.register(Arc::new(updates_auto_provider::AutoUpdatesCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
