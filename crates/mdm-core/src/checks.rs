@@ -354,6 +354,18 @@ pub struct ResolvedCheck {
     /// Resolved parameter values.
     #[serde(default)]
     pub params: BTreeMap<String, ParamValue>,
+    /// Skip preview confirmation when pack entry explicitly enables auto-confirm.
+    #[serde(default)]
+    pub auto_confirm: bool,
+    /// Admin has confirmed enforcement for the current pack/check settings.
+    #[serde(default)]
+    pub confirmed: bool,
+    /// Admin explicitly opted in for `automatic_opt_in` remediation.
+    #[serde(default)]
+    pub opt_in_fix: bool,
+    /// Version/hash key of the resolved pack + parameters for preview/circuit-breaker reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_key: Option<String>,
 }
 
 /// Outcome of evaluating a single check on an endpoint.
@@ -373,17 +385,26 @@ pub enum CheckStatus {
 }
 
 /// Outcome of enforcement when a failing check is configured in [`CheckMode::Enforce`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnforcementOutcome {
     /// Check passed, was in `report`/`off` mode, or is manual-only.
     NotAttempted,
+    /// First run in `enforce` (or after settings change) previewed planned changes without applying.
+    Previewed {
+        /// Planned changes awaiting admin confirmation.
+        changes: Vec<String>,
+    },
     /// Remediation succeeded and the post-remediation check passed.
     Applied,
+    /// Remediation succeeded and the re-evaluation verified the fix.
+    Fixed,
     /// Preview/dry-run completed without mutating state.
     DryRun,
     /// Guardrail or confirmation gate blocked automatic remediation.
     Blocked,
+    /// Circuit breaker suspended enforcement after 3 consecutive failures.
+    Suspended,
     /// Remediation attempted but failed.
     Failed,
 }
@@ -673,6 +694,27 @@ pub struct DeviceAssignment {
     pub resolved_checks: Vec<ResolvedCheck>,
     /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
+}
+
+/// Request body for `POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmEnforcementRequest {
+    /// Whether to also enable opt-in for `automatic_opt_in` checks.
+    #[serde(default)]
+    pub opt_in_fix: bool,
+}
+
+/// Response for `POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmEnforcementResponse {
+    /// Target device ID.
+    pub device_id: crate::DeviceId,
+    /// Target check ID.
+    pub check_id: CheckId,
+    /// Whether enforcement is confirmed for the next sync bundle.
+    pub confirmed: bool,
+    /// Whether opt-in automatic fixing is enabled.
+    pub opt_in_fix: bool,
 }
 
 /// Request to create or update a custom check pack (`POST /api/v1/packs`, `PUT /api/v1/packs/{id}`).

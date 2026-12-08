@@ -645,6 +645,10 @@ mod tests {
             check_id: crate::CheckId::parse("disk.luks_enabled").expect("id"),
             mode: crate::CheckMode::Enforce,
             params: BTreeMap::new(),
+            auto_confirm: false,
+            confirmed: false,
+            opt_in_fix: false,
+            settings_key: None,
         });
         bundle.payload_b64 =
             BASE64_STANDARD.encode(serde_json::to_vec(&altered).expect("serialize"));

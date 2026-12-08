@@ -1,13 +1,14 @@
+use crate::guardrails::{EnforcementGuardrails, GuardrailDecision};
 use chrono::{DateTime, Utc};
 use mdm_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamValue,
-    ResolvedCheck, compute_device_state,
+    RemediationKind, ResolvedCheck, compute_device_state,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Boxed async future returned by [`CheckProvider`] methods.
@@ -143,6 +144,7 @@ pub struct CheckEngine {
     providers: Vec<Arc<dyn CheckProvider>>,
     index: HashMap<CheckId, usize>,
     definitions: Vec<CheckDefinition>,
+    guardrails: Arc<Mutex<EnforcementGuardrails>>,
     per_check_timeout: Duration,
 }
 
@@ -170,6 +172,7 @@ impl CheckEngine {
             providers: Vec::new(),
             index: HashMap::new(),
             definitions: Vec::new(),
+            guardrails: Arc::new(Mutex::new(EnforcementGuardrails::new())),
             per_check_timeout,
         }
     }
@@ -230,6 +233,10 @@ impl CheckEngine {
         results
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Coordinates evaluation, guardrail gates, remediation, re-check, timeout, and panic recovery"
+    )]
     async fn run_single_check(
         &self,
         provider: Arc<dyn CheckProvider>,
@@ -246,31 +253,118 @@ impl CheckEngine {
                 }
             };
             if res.status == CheckStatus::Fail && check.mode == CheckMode::Enforce {
-                match provider
-                    .remediate(&check.check_id, &check.params, ctx)
+                let is_manual = self.definitions.iter().any(|d| {
+                    d.id == check.check_id && d.remediation_kind == RemediationKind::Manual
+                });
+                if is_manual {
+                    return res;
+                }
+                let is_opt_in_only = self.definitions.iter().any(|d| {
+                    d.id == check.check_id && d.remediation_kind == RemediationKind::AutomaticOptIn
+                });
+                let settings_key = check
+                    .settings_key
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned());
+
+                let preview = provider
+                    .preview(&check.check_id, &check.params, ctx)
                     .await
-                {
-                    Ok(EnforcementOutcome::Applied) => {
-                        match provider.evaluate(&check.check_id, &check.params, ctx).await {
-                            Ok(mut recheck) => {
-                                recheck.enforcement = EnforcementOutcome::Applied;
-                                res = recheck;
+                    .unwrap_or_else(|_| PreviewAction {
+                        summary: "Remediation preview".to_owned(),
+                        planned_changes: Vec::new(),
+                    });
+
+                let decision = {
+                    let mut gr = self
+                        .guardrails
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if check.confirmed {
+                        gr.confirm_enforcement(
+                            check.check_id.as_str(),
+                            &settings_key,
+                            check.opt_in_fix,
+                        );
+                    }
+                    gr.evaluate_gate(
+                        check.check_id.as_str(),
+                        &settings_key,
+                        is_opt_in_only,
+                        check.auto_confirm,
+                        &preview,
+                    )
+                };
+
+                match decision {
+                    GuardrailDecision::Previewed { changes } => {
+                        res.enforcement = EnforcementOutcome::Previewed { changes };
+                    }
+                    GuardrailDecision::RequiresOptIn => {
+                        res.enforcement = EnforcementOutcome::Blocked;
+                    }
+                    GuardrailDecision::Suspended => {
+                        res.enforcement = EnforcementOutcome::Suspended;
+                    }
+                    GuardrailDecision::Proceed => {
+                        match provider
+                            .remediate(&check.check_id, &check.params, ctx)
+                            .await
+                        {
+                            Ok(EnforcementOutcome::Applied | EnforcementOutcome::Fixed) => {
+                                match provider.evaluate(&check.check_id, &check.params, ctx).await {
+                                    Ok(mut recheck) => {
+                                        if recheck.status == CheckStatus::Pass {
+                                            let mut gr = self
+                                                .guardrails
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            gr.record_success(check.check_id.as_str());
+                                            recheck.enforcement = EnforcementOutcome::Fixed;
+                                        } else {
+                                            let mut gr = self
+                                                .guardrails
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            let tripped = gr.record_failure(
+                                                check.check_id.as_str(),
+                                                &settings_key,
+                                            );
+                                            recheck.enforcement = if tripped {
+                                                EnforcementOutcome::Suspended
+                                            } else {
+                                                EnforcementOutcome::Failed
+                                            };
+                                        }
+                                        res = recheck;
+                                    }
+                                    Err(err) => {
+                                        return error_result(
+                                            &check.check_id,
+                                            check.mode,
+                                            now,
+                                            started,
+                                            err,
+                                        );
+                                    }
+                                }
                             }
+                            Ok(outcome) => res.enforcement = outcome,
                             Err(err) => {
-                                return error_result(
-                                    &check.check_id,
-                                    check.mode,
-                                    now,
-                                    started,
-                                    err,
-                                );
+                                let mut gr = self
+                                    .guardrails
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let tripped =
+                                    gr.record_failure(check.check_id.as_str(), &settings_key);
+                                res.enforcement = if tripped {
+                                    EnforcementOutcome::Suspended
+                                } else {
+                                    EnforcementOutcome::Failed
+                                };
+                                res.details = Some(err);
                             }
                         }
-                    }
-                    Ok(outcome) => res.enforcement = outcome,
-                    Err(err) => {
-                        res.enforcement = EnforcementOutcome::Failed;
-                        res.details = Some(err);
                     }
                 }
             }
@@ -430,6 +524,10 @@ mod tests {
                     check_id: id.clone(),
                     mode: CheckMode::Report,
                     params: BTreeMap::new(),
+                    auto_confirm: false,
+                    confirmed: false,
+                    opt_in_fix: false,
+                    settings_key: None,
                 }],
                 &ctx,
             )
@@ -439,19 +537,46 @@ mod tests {
         assert_eq!(report_res[0].enforcement, EnforcementOutcome::NotAttempted);
         assert!(!fixed.load(Ordering::SeqCst));
 
+        // First enforce run previews without mutating until confirmed.
+        let preview_res = engine
+            .evaluate_all(
+                &[ResolvedCheck {
+                    check_id: id.clone(),
+                    mode: CheckMode::Enforce,
+                    params: BTreeMap::new(),
+                    auto_confirm: false,
+                    confirmed: false,
+                    opt_in_fix: false,
+                    settings_key: Some("v1".to_owned()),
+                }],
+                &ctx,
+            )
+            .await;
+        assert_eq!(preview_res.len(), 1);
+        assert!(matches!(
+            preview_res[0].enforcement,
+            EnforcementOutcome::Previewed { .. }
+        ));
+        assert!(!fixed.load(Ordering::SeqCst));
+
+        // Confirmed enforce run applies remediation and re-checks -> Fixed.
         let enforce_res = engine
             .evaluate_all(
                 &[ResolvedCheck {
                     check_id: id,
                     mode: CheckMode::Enforce,
                     params: BTreeMap::new(),
+                    auto_confirm: false,
+                    confirmed: true,
+                    opt_in_fix: false,
+                    settings_key: Some("v1".to_owned()),
                 }],
                 &ctx,
             )
             .await;
         assert_eq!(enforce_res.len(), 1);
         assert_eq!(enforce_res[0].status, CheckStatus::Pass);
-        assert_eq!(enforce_res[0].enforcement, EnforcementOutcome::Applied);
+        assert_eq!(enforce_res[0].enforcement, EnforcementOutcome::Fixed);
         assert!(fixed.load(Ordering::SeqCst));
     }
 
@@ -471,11 +596,19 @@ mod tests {
                         check_id: CheckId::parse("fake.control").expect("id"),
                         mode: CheckMode::Report,
                         params: BTreeMap::new(),
+                        auto_confirm: false,
+                        confirmed: false,
+                        opt_in_fix: false,
+                        settings_key: None,
                     },
                     ResolvedCheck {
                         check_id: CheckId::parse("unknown.rule").expect("id"),
                         mode: CheckMode::Report,
                         params: BTreeMap::new(),
+                        auto_confirm: false,
+                        confirmed: false,
+                        opt_in_fix: false,
+                        settings_key: None,
                     },
                 ],
                 &ctx,
@@ -496,6 +629,10 @@ mod tests {
                     check_id: CheckId::parse("fake.control").expect("id"),
                     mode: CheckMode::Report,
                     params: BTreeMap::new(),
+                    auto_confirm: false,
+                    confirmed: false,
+                    opt_in_fix: false,
+                    settings_key: None,
                 }],
                 &ctx,
             )
