@@ -210,6 +210,7 @@ impl ReconciliationEngine {
             Box::new(OsVersionReconciler),
             Box::new(DeclarativePolicyReconciler),
             Box::new(PackagePolicyReconciler),
+            Box::new(crate::repo_audit::RepoPolicyReconciler),
         ])
     }
 
@@ -258,6 +259,7 @@ mod tests {
                 ("selinux".to_owned(), "enforcing".to_owned()),
             ]),
             packages: vec!["mdm-service".to_owned(), "missing-pkg".to_owned()],
+            managed_repos: Vec::new(),
         };
 
         let ctx = ReconcileContext {

@@ -9,6 +9,7 @@ pub mod fedora_packages;
 pub mod identity;
 pub mod package_remediation;
 pub mod reconciler;
+pub mod repo_audit;
 pub mod secrets;
 
 use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
@@ -205,6 +206,7 @@ impl ServiceState {
                 applied_policy_sequence: active_bundle.as_ref().map(|_| last_policy_sequence),
                 tamper_events: Vec::new(),
                 reboot_required: false,
+                repo_audit: None,
             },
         };
 
@@ -296,8 +298,14 @@ impl ServiceState {
             .status
             .policy_statuses
             .clone_from(&report.statuses);
-        guard.device.status.compliant =
-            report.all_converged && guard.device.status.package_summary.security_updates_count == 0;
+        guard.device.status.compliant = report.all_converged
+            && guard.device.status.package_summary.security_updates_count == 0
+            && guard
+                .device
+                .status
+                .repo_audit
+                .as_ref()
+                .is_none_or(|a| a.compliant);
         guard.device.status.last_seen = ctx.now;
 
         report
@@ -330,19 +338,22 @@ impl ServiceState {
             let reboot = package_remediation::PackageExecutor::detect_reboot_required(
                 &package_remediation::SystemDnf5Executor,
             );
-            (inv, reboot)
+            let repo_audit = repo_audit::collect_local_repo_audit(None);
+            (inv, reboot, repo_audit)
         })
         .await;
         match collected {
-            Ok((Ok(inventory), reboot_required)) => {
+            Ok((Ok(inventory), reboot_required, repo_audit_report)) => {
                 let mut guard = self.inner.write().await;
                 guard.device.status.package_summary = inventory.summary.clone();
-                guard.device.status.compliant = inventory.summary.security_updates_count == 0;
+                guard.device.status.compliant =
+                    inventory.summary.security_updates_count == 0 && repo_audit_report.compliant;
                 guard.device.status.last_seen = inventory.collected_at;
                 guard.device.status.reboot_required = reboot_required;
+                guard.device.status.repo_audit = Some(repo_audit_report);
                 guard.packages = Some(inventory);
             }
-            Ok((Err(err), _)) => {
+            Ok((Err(err), _, _)) => {
                 tracing::warn!(%err, "package inventory collection failed");
             }
             Err(err) => {
@@ -1266,6 +1277,7 @@ mod tests {
             target_os_version: None,
             policies: BTreeMap::from([("agent".to_owned(), "mdm-serviced".to_owned())]),
             packages: Vec::new(),
+            managed_repos: Vec::new(),
         };
         let valid_bundle = sign_test_bundle(&signing_key, device_id, 2, valid_spec.clone());
 
@@ -1280,6 +1292,7 @@ mod tests {
                 target_os_version: Some("evil-os".to_owned()),
                 policies: BTreeMap::new(),
                 packages: Vec::new(),
+                managed_repos: Vec::new(),
             },
         );
 
@@ -1374,6 +1387,7 @@ mod tests {
             target_os_version: None,
             policies: BTreeMap::from([("firewall".to_owned(), "enabled".to_owned())]),
             packages: Vec::new(),
+            managed_repos: Vec::new(),
         };
         let bundle = signing_key
             .sign(&mdm_core::PolicyBundlePayload {
