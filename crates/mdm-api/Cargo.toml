@@ -19,6 +19,7 @@ workspace = true
 axum.workspace = true
 chrono.workspace = true
 mdm-core.workspace = true
+reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

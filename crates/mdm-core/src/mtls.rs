@@ -245,6 +245,18 @@ impl DeviceIdentityKey {
         encode_pem("PRIVATE KEY", &pkcs8_der)
     }
 
+    /// Returns the base64-encoded 32-byte Ed25519 public key.
+    #[must_use]
+    pub fn public_key_b64(&self) -> String {
+        BASE64_STANDARD.encode(self.key_pair.public_key().as_ref())
+    }
+
+    /// Signs `message` with this Ed25519 identity key and returns standard base64.
+    #[must_use]
+    pub fn sign_b64(&self, message: &[u8]) -> String {
+        BASE64_STANDARD.encode(self.key_pair.sign(message).as_ref())
+    }
+
     /// Signs a [`DeviceCsr`] proving possession of this device identity key.
     #[must_use]
     pub fn sign_csr(&self, device_id: DeviceId) -> DeviceCsr {
@@ -452,6 +464,41 @@ impl DeviceCa {
         );
         Ok(encode_pem("CERTIFICATE", &der))
     }
+}
+
+/// Verifies a Base64-encoded Ed25519 signature over `message` using a Base64 public key.
+///
+/// # Errors
+///
+/// Returns [`MtlsError`] if decoding or signature verification fails.
+pub fn verify_ed25519_b64(
+    public_key_b64: &str,
+    message: &[u8],
+    signature_b64: &str,
+) -> Result<(), MtlsError> {
+    let pub_bytes = BASE64_STANDARD
+        .decode(public_key_b64.trim())
+        .map_err(|err| MtlsError::InvalidEncoding(err.to_string()))?;
+    if pub_bytes.len() != ED25519_SEED_LEN {
+        return Err(MtlsError::InvalidKey(
+            "Ed25519 public key must be 32 bytes".to_owned(),
+        ));
+    }
+    let sig_bytes = BASE64_STANDARD
+        .decode(signature_b64.trim())
+        .map_err(|err| MtlsError::InvalidEncoding(err.to_string()))?;
+    UnparsedPublicKey::new(&ED25519, &pub_bytes)
+        .verify(message, &sig_bytes)
+        .map_err(|_| MtlsError::InvalidCsrSignature)
+}
+
+/// Generates `len` cryptographically random bytes encoded as standard Base64.
+#[must_use]
+pub fn generate_random_b64(len: usize) -> String {
+    let mut buf = vec![0_u8; len];
+    let rng = SystemRandom::new();
+    let _ = rng.fill(&mut buf);
+    BASE64_STANDARD.encode(buf)
 }
 
 /// Computes the lowercase hex SHA-256 fingerprint of a DER-encoded certificate.

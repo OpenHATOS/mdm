@@ -1,23 +1,86 @@
 import type {
+  AdminSessionInfo,
+  BootstrapCompleteRequest,
   DeviceListResponse,
   DeviceRecord,
   FirmwareInventory,
   FlatpakInventory,
   PackageInventory,
+  PasskeyAssertionRequest,
+  PasskeyChallengeResponse,
 } from '~/types/mdm'
 
 export function useMdmApi() {
   const config = useRuntimeConfig()
   const baseUrl = String(config.public.apiBase).replace(/\/$/, '')
+  const csrfToken = useState<string | null>('mdm_csrf_token', () => null)
+
+  function updateSessionCsrf(info: AdminSessionInfo | null) {
+    csrfToken.value = info?.csrf_token ?? null
+  }
+
+  async function apiFetch<T>(path: string, init: Record<string, unknown> = {}): Promise<T> {
+    const method = String(init.method ?? 'GET').toUpperCase()
+    const headers: Record<string, string> = {
+      ...(init.headers as Record<string, string> | undefined),
+    }
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && csrfToken.value) {
+      headers['X-CSRF-Token'] = csrfToken.value
+    }
+    return $fetch<T>(`${baseUrl}${path}`, {
+      credentials: 'include',
+      ...init,
+      headers,
+    })
+  }
+
+  async function getAuthMe(): Promise<AdminSessionInfo> {
+    const info = await apiFetch<AdminSessionInfo>('/api/v1/auth/me')
+    updateSessionCsrf(info)
+    return info
+  }
+
+  async function completeBootstrap(payload: BootstrapCompleteRequest): Promise<AdminSessionInfo> {
+    const info = await apiFetch<AdminSessionInfo>('/api/v1/auth/bootstrap', {
+      method: 'POST',
+      body: payload,
+    })
+    updateSessionCsrf(info)
+    return info
+  }
+
+  async function startPasskeyLogin(): Promise<PasskeyChallengeResponse> {
+    return apiFetch<PasskeyChallengeResponse>('/api/v1/auth/passkey/login/start', {
+      method: 'POST',
+    })
+  }
+
+  async function finishPasskeyLogin(payload: PasskeyAssertionRequest): Promise<AdminSessionInfo> {
+    const info = await apiFetch<AdminSessionInfo>('/api/v1/auth/passkey/login/finish', {
+      method: 'POST',
+      body: payload,
+    })
+    updateSessionCsrf(info)
+    return info
+  }
+
+  async function startOidcLogin(): Promise<{ auth_url: string; state: string }> {
+    return apiFetch<{ auth_url: string; state: string }>('/api/v1/auth/oidc/login')
+  }
+
+  async function logout(): Promise<void> {
+    await apiFetch('/api/v1/auth/logout', { method: 'POST' })
+    updateSessionCsrf(null)
+  }
 
   async function listDevices(needsSecurityPatches = false): Promise<DeviceRecord[]> {
     const query = needsSecurityPatches ? '?needs_security_patches=true' : ''
-    const res = await $fetch<DeviceListResponse>(`${baseUrl}/api/v1/devices${query}`)
+    const res = await apiFetch<DeviceListResponse>(`/api/v1/devices${query}`)
     return res.devices
   }
 
   async function getDevice(id: string): Promise<DeviceRecord> {
-    return $fetch<DeviceRecord>(`${baseUrl}/api/v1/devices/${encodeURIComponent(id)}`)
+    return apiFetch<DeviceRecord>(`/api/v1/devices/${encodeURIComponent(id)}`)
   }
 
   async function getDevicePackages(
@@ -28,15 +91,15 @@ export function useMdmApi() {
     if (opts?.securityOnly) params.set('security_only', 'true')
     if (opts?.search?.trim()) params.set('search', opts.search.trim())
     const qs = params.toString() ? `?${params.toString()}` : ''
-    return $fetch<PackageInventory>(`${baseUrl}/api/v1/devices/${encodeURIComponent(id)}/packages${qs}`)
+    return apiFetch<PackageInventory>(`/api/v1/devices/${encodeURIComponent(id)}/packages${qs}`)
   }
 
   async function getDeviceFlatpaks(id: string): Promise<FlatpakInventory> {
-    return $fetch<FlatpakInventory>(`${baseUrl}/api/v1/devices/${encodeURIComponent(id)}/flatpaks`)
+    return apiFetch<FlatpakInventory>(`/api/v1/devices/${encodeURIComponent(id)}/flatpaks`)
   }
 
   async function getDeviceFirmware(id: string): Promise<FirmwareInventory> {
-    return $fetch<FirmwareInventory>(`${baseUrl}/api/v1/devices/${encodeURIComponent(id)}/firmware`)
+    return apiFetch<FirmwareInventory>(`/api/v1/devices/${encodeURIComponent(id)}/firmware`)
   }
 
   async function checkHealth(): Promise<string> {
@@ -45,6 +108,13 @@ export function useMdmApi() {
 
   return {
     baseUrl,
+    csrfToken,
+    getAuthMe,
+    completeBootstrap,
+    startPasskeyLogin,
+    finishPasskeyLogin,
+    startOidcLogin,
+    logout,
     listDevices,
     getDevice,
     getDevicePackages,

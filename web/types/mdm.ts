@@ -159,3 +159,42 @@ export interface DeviceRecord {
 export interface DeviceListResponse {
   devices: DeviceRecord[]
 }
+
+export type AdminRole = 'owner' | 'admin' | 'viewer'
+
+export interface AdminUser {
+  id: string
+  email: string
+  display_name: string
+  role: AdminRole
+  created_at: string
+}
+
+export interface AdminSessionInfo {
+  user: AdminUser
+  csrf_token: string
+  expires_at: string
+}
+
+export interface BootstrapCompleteRequest {
+  token: string
+  email: string
+  display_name: string
+  credential_id: string
+  public_key_b64: string
+  label?: string | null
+}
+
+export interface PasskeyChallengeResponse {
+  challenge_id: string
+  challenge_b64: string
+  rp_id: string
+  expires_at: string
+}
+
+export interface PasskeyAssertionRequest {
+  challenge_id: string
+  credential_id: string
+  signature_b64: string
+  sign_count?: number
+}
