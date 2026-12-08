@@ -506,6 +506,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             "/api/v1/devices/{id}/checks/{check}/history",
             get(checks_store::get_device_check_history),
         )
+        .route(
+            "/api/v1/devices/{id}/checks/{check}/confirm-enforcement",
+            post(packs::confirm_enforcement),
+        )
         .route("/api/v1/devices/{id}/packages", get(get_device_packages))
         .route("/api/v1/devices/{id}/flatpaks", get(get_device_flatpaks))
         .route("/api/v1/devices/{id}/firmware", get(get_device_firmware))

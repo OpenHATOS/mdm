@@ -98,7 +98,7 @@ pub(crate) async fn persist_check_results(
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_else(|| "report".to_owned());
                 let enforcement_json =
-                    serde_json::to_value(result.enforcement).map_err(|_| ApiError::Internal)?;
+                    serde_json::to_value(&result.enforcement).map_err(|_| ApiError::Internal)?;
                 let duration_i64 = i64::try_from(result.duration_ms).unwrap_or(i64::MAX);
 
                 sqlx::query(

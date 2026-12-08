@@ -1980,6 +1980,10 @@ mod tests {
                 check_id: mdm_core::CheckId::parse("stub.check").expect("id"),
                 mode: mdm_core::CheckMode::Report,
                 params: BTreeMap::new(),
+                auto_confirm: false,
+                confirmed: false,
+                opt_in_fix: false,
+                settings_key: None,
             });
         }
 

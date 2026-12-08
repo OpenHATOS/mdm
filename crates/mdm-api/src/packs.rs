@@ -5,8 +5,9 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use mdm_core::{
     AdminSessionInfo, CheckDefinition, CheckId, CheckMode, CheckOverride, CheckPack,
-    DeviceAssignment, DeviceAssignmentRequest, DeviceId, DeviceSpec, PackEntry, ParamValue,
-    ResolvedCheck, StoredCheckPack, UpsertCheckPackRequest,
+    ConfirmEnforcementRequest, ConfirmEnforcementResponse, DeviceAssignment,
+    DeviceAssignmentRequest, DeviceId, DeviceSpec, PackEntry, ParamValue, ResolvedCheck,
+    StoredCheckPack, UpsertCheckPackRequest,
 };
 use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
@@ -122,6 +123,10 @@ fn resolve_checks(
             check_id,
             mode,
             params,
+            auto_confirm: false,
+            confirmed: false,
+            opt_in_fix: false,
+            settings_key: Some(format!("{}:{}", pack.id, pack.version)),
         })
         .collect())
 }
@@ -548,4 +553,68 @@ pub(crate) async fn update_device_spec(
     )
     .await;
     Ok(Json(saved))
+}
+
+/// `POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`
+pub(crate) async fn confirm_enforcement(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path((raw_id, raw_check)): Path<(String, String)>,
+    Json(req): Json<ConfirmEnforcementRequest>,
+) -> Result<Json<ConfirmEnforcementResponse>, ApiError> {
+    if !session.user.role.can_mutate() {
+        return Err(ApiError::Forbidden(
+            "admin or owner role required".to_owned(),
+        ));
+    }
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+    let check_id = CheckId::parse(&raw_check)
+        .map_err(|e| ApiError::BadRequest(format!("invalid check id: {e}")))?;
+
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let stored = guard
+                .devices
+                .get_mut(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            let Some(chk) = stored
+                .record
+                .spec
+                .checks
+                .iter_mut()
+                .find(|c| c.check_id == check_id)
+            else {
+                return Err(ApiError::NotFound(format!(
+                    "check '{check_id}' is not assigned to device {device_id}"
+                )));
+            };
+            chk.confirmed = true;
+            if req.opt_in_fix {
+                chk.opt_in_fix = true;
+            }
+        }
+        DeviceStore::Postgres(_) => {
+            return Err(ApiError::Unprocessable(
+                "postgres confirm-enforcement requires migrated spec row".to_owned(),
+            ));
+        }
+    }
+
+    admin_auth::record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "confirm_enforcement",
+        "success",
+        &format!("confirmed enforcement of {check_id} on {device_id}"),
+    )
+    .await;
+    Ok(Json(ConfirmEnforcementResponse {
+        device_id,
+        check_id,
+        confirmed: true,
+        opt_in_fix: req.opt_in_fix,
+    }))
 }
