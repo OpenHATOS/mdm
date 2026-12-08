@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { CreateExceptionRequest, CreateRolloutRequest, ExceptionScope, UpsertGroupRequest } from '~/types/mdm'
+import type { AlertChannelKind, CreateAlertChannelRequest, CreateExceptionRequest, CreateRolloutRequest, ExceptionScope, UpsertGroupRequest } from '~/types/mdm'
 
 const {
   listGroups,
@@ -11,6 +11,9 @@ const {
   listExceptions,
   createException,
   deleteException,
+  listAlertChannels,
+  createAlertChannel,
+  testAlertChannel,
   listPacks,
 } = useMdmApi()
 
@@ -18,8 +21,14 @@ const { data: groups, refresh: refreshGroups } = await useAsyncData('fleet-group
 const { data: rollouts, refresh: refreshRollouts } = await useAsyncData('fleet-rollouts', listRollouts)
 const { data: auditEvents, refresh: refreshAudit } = await useAsyncData('fleet-audit', listAuditEvents)
 const { data: exceptions, refresh: refreshExceptions } = await useAsyncData('fleet-exceptions', listExceptions)
+const { data: alertChannels, refresh: refreshAlerts } = await useAsyncData('fleet-alerts', listAlertChannels)
 const { data: packs } = await useAsyncData('fleet-packs', listPacks)
 
+const alertName = ref('')
+const alertKind = ref<AlertChannelKind>('ntfy')
+const alertTarget = ref('')
+const alertRecipient = ref('')
+const alertSecret = ref('')
 const excCheckId = ref('')
 const excScope = ref<ExceptionScope>('fleet')
 const excTargetId = ref('')
@@ -92,6 +101,29 @@ async function onDeleteException(id: string) {
   await deleteException(id)
   statusMessage.value = 'Exception removed.'
   await Promise.all([refreshExceptions(), refreshAudit()])
+}
+
+async function onCreateAlertChannel() {
+  if (!alertName.value.trim() || !alertTarget.value.trim()) return
+  const payload: CreateAlertChannelRequest = {
+    name: alertName.value.trim(),
+    kind: alertKind.value,
+    target: alertTarget.value.trim(),
+    recipient: alertKind.value === 'smtp' ? alertRecipient.value.trim() : null,
+    secret: alertSecret.value.trim() || null,
+  }
+  await createAlertChannel(payload)
+  alertName.value = ''
+  alertTarget.value = ''
+  alertRecipient.value = ''
+  alertSecret.value = ''
+  statusMessage.value = 'Alert channel added.'
+  await Promise.all([refreshAlerts(), refreshAudit()])
+}
+
+async function onTestAlertChannel(id: string) {
+  await testAlertChannel(id)
+  statusMessage.value = 'Test alert dispatched.'
 }
 </script>
 
@@ -172,6 +204,29 @@ async function onDeleteException(id: string) {
         </li>
       </ul>
       <p v-else>No accepted risks recorded.</p>
+    </div>
+
+    <div class="card" style="margin-bottom: 1.5rem;">
+      <h2>Admin Alert Channels</h2>
+      <form class="inline-form" @submit.prevent="onCreateAlertChannel">
+        <input v-model="alertName" placeholder="Channel name" required>
+        <select v-model="alertKind">
+          <option value="ntfy">ntfy</option>
+          <option value="webhook">Webhook (HMAC)</option>
+          <option value="smtp">SMTP Email</option>
+        </select>
+        <input v-model="alertTarget" placeholder="Target URL or host:port" required>
+        <input v-if="alertKind === 'smtp'" v-model="alertRecipient" placeholder="Recipient email" required>
+        <input v-else v-model="alertSecret" placeholder="Optional HMAC secret / token">
+        <button type="submit">Add Channel</button>
+      </form>
+      <ul v-if="alertChannels?.length">
+        <li v-for="ch in alertChannels" :key="ch.channel_id">
+          <strong>{{ ch.name }}</strong> [{{ ch.kind }}] → <code>{{ ch.target }}</code>
+          <button type="button" @click="onTestAlertChannel(ch.channel_id)">Send test</button>
+        </li>
+      </ul>
+      <p v-else>No alert channels configured.</p>
     </div>
 
     <div class="card">

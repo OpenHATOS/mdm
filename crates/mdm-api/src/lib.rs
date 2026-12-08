@@ -5,6 +5,7 @@
 //! and processing sync requests from `mdm-serviced`.
 
 pub mod admin_auth;
+mod alerts;
 mod checks_store;
 mod commands;
 mod exceptions;
@@ -132,6 +133,7 @@ struct MemoryStore {
     commands: HashMap<DeviceId, Vec<mdm_core::SignedRemoteCommand>>,
     fleet: fleet::MemoryFleetState,
     exceptions: exceptions::MemoryExceptionsState,
+    alerts: alerts::MemoryAlertsState,
 }
 
 #[derive(Debug, Clone)]
@@ -588,6 +590,19 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             "/api/v1/exceptions/{exception_id}",
             axum::routing::delete(exceptions::delete_exception),
         )
+        .route(
+            "/api/v1/alerts/channels",
+            get(alerts::list_channels).post(alerts::create_channel),
+        )
+        .route(
+            "/api/v1/alerts/channels/{channel_id}",
+            axum::routing::delete(alerts::delete_channel),
+        )
+        .route(
+            "/api/v1/alerts/channels/{channel_id}/test",
+            post(alerts::test_channel),
+        )
+        .route("/api/v1/alerts/deliveries", get(alerts::list_deliveries))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin_auth::require_admin_session,
@@ -1180,6 +1195,10 @@ async fn get_recovery_key_audit(
     Ok(Json(events))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Syncs posture, checks, exceptions, group inheritance, commands, and non-blocking alerts"
+)]
 async fn sync_device(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1265,6 +1284,39 @@ async fn sync_device(
 
     if !incoming_tamper_events.is_empty() {
         record_tamper_events(&state.store, req.device_id, &incoming_tamper_events).await?;
+        alerts::dispatch_alert_background(
+            state.store.clone(),
+            state.escrow_master_key,
+            mdm_core::AlertPayload {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                event_kind: mdm_core::AlertEventKind::TamperEvent,
+                title: "Tamper event reported".to_owned(),
+                message: format!(
+                    "Device {} reported {} tamper event(s)",
+                    req.device_id,
+                    incoming_tamper_events.len()
+                ),
+                device_id: Some(req.device_id),
+                dedup_key: format!("tamper:{}", req.device_id),
+                occurred_at: synced_at,
+            },
+        );
+    }
+
+    if computed_state == mdm_core::DeviceState::NonCompliant {
+        alerts::dispatch_alert_background(
+            state.store.clone(),
+            state.escrow_master_key,
+            mdm_core::AlertPayload {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                event_kind: mdm_core::AlertEventKind::DeviceNonCompliantOrStale,
+                title: "Device non-compliant".to_owned(),
+                message: format!("Device {} transitioned to non_compliant", req.device_id),
+                device_id: Some(req.device_id),
+                dedup_key: format!("non_compliant:{}", req.device_id),
+                occurred_at: synced_at,
+            },
+        );
     }
 
     let spec = fleet::apply_group_inheritance(&state.store, req.device_id, &spec).await?;

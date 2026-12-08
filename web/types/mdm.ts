@@ -399,3 +399,26 @@ export interface CreateExceptionRequest {
   reason: string
   expires_at: string
 }
+
+export type AlertChannelKind = 'smtp' | 'ntfy' | 'webhook'
+
+export interface AlertChannelView {
+  channel_id: string
+  name: string
+  kind: AlertChannelKind
+  target: string
+  recipient?: string | null
+  has_secret: boolean
+  daily_digest: boolean
+  dedup_window_secs: number
+  enabled: boolean
+  created_at: string
+}
+
+export interface CreateAlertChannelRequest {
+  name: string
+  kind: AlertChannelKind
+  target: string
+  recipient?: string | null
+  secret?: string | null
+}

@@ -1221,5 +1221,12 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ("/api/v1/exceptions", RouteZone::Admin),
         ("/api/v1/exceptions/expiring", RouteZone::Admin),
         ("/api/v1/exceptions/{exception_id}", RouteZone::Admin),
+        ("/api/v1/alerts/channels", RouteZone::Admin),
+        ("/api/v1/alerts/channels/{channel_id}", RouteZone::Admin),
+        (
+            "/api/v1/alerts/channels/{channel_id}/test",
+            RouteZone::Admin,
+        ),
+        ("/api/v1/alerts/deliveries", RouteZone::Admin),
     ]
 }

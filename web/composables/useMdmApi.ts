@@ -1,8 +1,10 @@
 import type {
   AdminSessionInfo,
+  AlertChannelView,
   BootstrapCompleteRequest,
   CheckDefinition,
   CheckException,
+  CreateAlertChannelRequest,
   CreateExceptionRequest,
   CreateRolloutRequest,
   DeviceAssignment,
@@ -206,6 +208,23 @@ export function useMdmApi() {
     })
   }
 
+  async function listAlertChannels(): Promise<AlertChannelView[]> {
+    return apiFetch<AlertChannelView[]>('/api/v1/alerts/channels')
+  }
+
+  async function createAlertChannel(payload: CreateAlertChannelRequest): Promise<AlertChannelView> {
+    return apiFetch<AlertChannelView>('/api/v1/alerts/channels', {
+      method: 'POST',
+      body: payload,
+    })
+  }
+
+  async function testAlertChannel(channelId: string): Promise<void> {
+    await apiFetch(`/api/v1/alerts/channels/${encodeURIComponent(channelId)}/test`, {
+      method: 'POST',
+    })
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -240,6 +259,9 @@ export function useMdmApi() {
     listExceptions,
     createException,
     deleteException,
+    listAlertChannels,
+    createAlertChannel,
+    testAlertChannel,
     checkHealth,
   }
 }
