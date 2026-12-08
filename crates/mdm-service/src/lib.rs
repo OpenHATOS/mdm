@@ -12,11 +12,13 @@ pub mod flatpak;
 pub mod guardrails;
 pub mod identity;
 pub mod package_remediation;
+pub mod posture_provider;
 pub mod providers;
 pub mod reconciler;
 pub mod repo_audit;
 pub mod secrets;
 pub mod storage;
+pub mod storage_provider;
 
 use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
 use axum::{
@@ -141,6 +143,7 @@ pub struct ServiceState {
     reconciler: Arc<ReconciliationEngine>,
     check_engine: Arc<checks::CheckEngine>,
     provider_cache: Arc<std::sync::RwLock<providers::ProviderInventoryCache>>,
+    disk_posture_cache: Arc<std::sync::RwLock<Option<mdm_core::DiskEncryptionPosture>>>,
     authorizer: Arc<dyn LocalAuthorizer>,
 }
 
@@ -233,6 +236,7 @@ impl ServiceState {
         let provider_cache = Arc::new(std::sync::RwLock::new(
             providers::ProviderInventoryCache::default(),
         ));
+        let disk_posture_cache = Arc::new(std::sync::RwLock::new(None));
         let mut check_engine = checks::CheckEngine::default();
         check_engine.register(Arc::new(providers::PackagesCheckProvider::new(Arc::clone(
             &provider_cache,
@@ -243,6 +247,10 @@ impl ServiceState {
         check_engine.register(Arc::new(providers::FirmwareCheckProvider::new(Arc::clone(
             &provider_cache,
         ))));
+        check_engine.register(Arc::new(
+            storage_provider::DiskEncryptionCheckProvider::new(Arc::clone(&disk_posture_cache)),
+        ));
+        check_engine.register(Arc::new(posture_provider::PostureCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
@@ -268,6 +276,7 @@ impl ServiceState {
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
             check_engine: Arc::new(check_engine),
             provider_cache,
+            disk_posture_cache,
             authorizer: Arc::new(PolkitAuthorizer {
                 require_peer_cred: config.socket_path.is_some(),
             }),
@@ -450,7 +459,10 @@ impl ServiceState {
                 guard.device.status.repo_audit = Some(repo_audit_report.clone());
                 guard.device.status.flatpak_summary = Some(flatpak_inv.summary.clone());
                 guard.device.status.firmware_summary = Some(firmware_inv.summary.clone());
-                guard.device.status.disk_encryption = Some(disk_posture);
+                guard.device.status.disk_encryption = Some(disk_posture.clone());
+                if let Ok(mut dc) = self.disk_posture_cache.write() {
+                    *dc = Some(disk_posture);
+                }
                 guard.packages = Some(inventory.clone());
                 guard.flatpak = Some(flatpak_inv.clone());
                 guard.firmware = Some(firmware_inv.clone());
