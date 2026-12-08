@@ -87,7 +87,6 @@ pub enum CliError {
 /// # Errors
 ///
 /// Returns [`CliError`] if the local service is unreachable or returns an error.
-#[expect(clippy::too_many_lines, reason = "Top-level CLI command dispatch")]
 pub async fn run(cli: Cli) -> Result<String, CliError> {
     let client = LocalServiceClient::new(cli.service_url)?;
 
@@ -97,21 +96,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             if cli.json {
                 Ok(serde_json::to_string_pretty(&status)?)
             } else {
-                let api = status.api_url.as_deref().unwrap_or("(standalone)");
-                let pkg = &status.device.status.package_summary;
-                Ok(format!(
-                    "Device:           {} ({})\nPlatform:         {}\nOS Version:       {}\nEnrollment:       {:?}\nAPI URL:          {api}\nCompliant:        {}\nReboot Required:  {}\nInstalled Pkgs:   {}\nUpdates Avail:    {}\nSecurity Patches: {}",
-                    status.device.hostname,
-                    status.device.id,
-                    status.device.platform,
-                    status.device.status.os_version,
-                    status.device.enrollment,
-                    status.device.status.compliant,
-                    status.device.status.reboot_required,
-                    pkg.installed_count,
-                    pkg.updates_available_count,
-                    pkg.security_updates_count,
-                ))
+                Ok(format_status_output(&status))
             }
         }
         Command::Packages { security_only } => {
@@ -234,6 +219,35 @@ fn format_packages_output(inv: &mdm_core::PackageInventory) -> String {
         }
     }
     out.trim_end().to_owned()
+}
+
+fn format_status_output(status: &mdm_ipc::LocalServiceStatus) -> String {
+    let api = status.api_url.as_deref().unwrap_or("(standalone)");
+    let pkg = &status.device.status.package_summary;
+    let mut out = format!(
+        "Device:           {} ({})\nPlatform:         {}\nOS Version:       {}\nEnrollment:       {:?}\nAPI URL:          {api}\nCompliant:        {}\nReboot Required:  {}\nInstalled Pkgs:   {}\nUpdates Avail:    {}\nSecurity Patches: {}",
+        status.device.hostname,
+        status.device.id,
+        status.device.platform,
+        status.device.status.os_version,
+        status.device.enrollment,
+        status.device.status.compliant,
+        status.device.status.reboot_required,
+        pkg.installed_count,
+        pkg.updates_available_count,
+        pkg.security_updates_count,
+    );
+    let facts = &status.device.status.facts;
+    if let Some(model) = facts.get("hardware.model") {
+        use std::fmt::Write as _;
+        let vendor = facts.get("hardware.vendor").map_or("", String::as_str);
+        let _ = write!(out, "\nHardware:         {vendor} {model}");
+    }
+    if let Some(failed) = facts.get("systemd.failed_units") {
+        use std::fmt::Write as _;
+        let _ = write!(out, "\nFailed Units:     {failed}");
+    }
+    out
 }
 
 fn format_firmware_output(inv: &mdm_core::FirmwareInventory) -> String {

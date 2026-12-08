@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod checks;
+pub mod facts;
 pub mod fedora_packages;
 pub mod firewall_provider;
 pub mod firmware;
@@ -415,15 +416,19 @@ impl ServiceState {
         if !self.collect_packages {
             return;
         }
-        let require_disk_encryption = {
+        let (require_disk_encryption, fact_categories) = {
             let guard = self.inner.read().await;
-            guard.device.spec.require_disk_encryption
+            let req_enc = guard.device.spec.require_disk_encryption
                 || guard
                     .device
                     .spec
                     .policies
                     .get("security.disk_encryption.required")
-                    .is_some_and(|v| v == "true")
+                    .is_some_and(|v| v == "true");
+            (
+                req_enc,
+                facts::parse_fact_categories(&guard.device.spec.policies),
+            )
         };
         let collected = tokio::task::spawn_blocking(move || {
             let inv = fedora_packages::collect_fedora_inventory();
@@ -437,6 +442,7 @@ impl ServiceState {
                 &storage::SystemStorageExecutor,
                 require_disk_encryption,
             );
+            let runtime_facts = facts::collect_local_facts(fact_categories.as_ref());
             (
                 inv,
                 reboot,
@@ -444,6 +450,7 @@ impl ServiceState {
                 flatpak_inv,
                 firmware_inv,
                 disk_posture,
+                runtime_facts,
             )
         })
         .await;
@@ -455,11 +462,13 @@ impl ServiceState {
                 flatpak_inv,
                 firmware_inv,
                 disk_posture,
+                runtime_facts,
             )) => {
                 let mut guard = self.inner.write().await;
                 guard.device.status.package_summary = inventory.summary.clone();
                 guard.device.status.last_seen = inventory.collected_at;
                 guard.device.status.reboot_required = reboot_required;
+                guard.device.status.facts = runtime_facts;
                 guard.device.status.repo_audit = Some(repo_audit_report.clone());
                 guard.device.status.flatpak_summary = Some(flatpak_inv.summary.clone());
                 guard.device.status.firmware_summary = Some(firmware_inv.summary.clone());
@@ -478,7 +487,7 @@ impl ServiceState {
                     cache.firmware = Some(firmware_inv);
                 }
             }
-            Ok((Err(err), _, _, _, _, _)) => {
+            Ok((Err(err), _, _, _, _, _, _)) => {
                 tracing::warn!(%err, "package inventory collection failed");
             }
             Err(err) => {
