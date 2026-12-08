@@ -4,7 +4,7 @@ description = "HTTP Web API server for OpenHATOS MDM deployed to Kubernetes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "AGPL-3.0-or-later"
 repository.workspace = true
 authors.workspace = true
 

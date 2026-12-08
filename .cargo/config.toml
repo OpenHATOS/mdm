@@ -1,4 +1,2 @@
-[resolver]
-# Require crates.io releases to be at least 7 days old where supported.
-# Uncomment once Cargo stabilizes resolver.global-min-publish-age or pass via unstable flags.
-# global-min-publish-age = "7 days"
+[registry]
+global-min-publish-age = "7 days"

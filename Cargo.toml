@@ -13,7 +13,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/OpenHATOS/mdm"
 authors = ["OpenHATOS Contributors"]
 
@@ -31,8 +31,8 @@ undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 # Internal workspace crates
-mdm-core = { path = "crates/mdm-core" }
-mdm-ipc = { path = "crates/mdm-ipc" }
+mdm-core = { version = "0.1.0", path = "crates/mdm-core" }
+mdm-ipc = { version = "0.1.0", path = "crates/mdm-ipc" }
 
 # Async & HTTP
 axum = "0.8"

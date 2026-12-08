@@ -32,3 +32,9 @@ web/.cache/
 web/dist
 web/.env
 
+# Build reports & release staging
+build/
+dist/
+bessemer.sarif
+bessemer.md
+

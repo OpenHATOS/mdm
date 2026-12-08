@@ -1,0 +1,30 @@
+# AGENTS.md
+
+Instructions for coding agents working in `OpenHATOS/mdm`.
+
+## Architecture
+
+- **Rust Edition 2024 / Resolver v3** multi-crate workspace (`MSRV = 1.88`, pinned in `Cargo.toml` and `rust-toolchain.toml`).
+- **Client & shared crates (`MIT OR Apache-2.0`):** `mdm-core`, `mdm-ipc`, `mdm-service` (`mdm-serviced`), `mdm-cli` (`mdm`), `mdm-gui` (Iced).
+- **Server & Web UI (`AGPL-3.0-or-later`):** `mdm-api` (Axum + PostgreSQL via `sqlx`), `web/` (Nuxt 3 static site), `Dockerfile`, `deploy/helm/mdm-api/`.
+- **Data flow:** `mdm` / `mdm-gui` ↔ `mdm-serviced` (localhost IPC) → `mdm-api` (optional remote sync) ← `web/` (static Nuxt UI).
+
+## Mandatory Quality Gates
+
+Run these before reporting any task complete:
+
+```bash
+just ci            # fmt-check, clippy (-D warnings), doc (-D warnings), nextest, doctests
+just helm-lint     # helm lint + helm template
+just web-generate  # static Nuxt build
+cargo deny check   # license, advisory, ban, and source policy
+bessemer           # rusty-dev maturity gate (configured in bessemer.toml)
+```
+
+## Coding & Safety Rules
+
+- `unsafe_code = "forbid"` workspace-wide. Never use bare `#[allow(...)]`; use `#[expect(clippy::..., reason = "...")]`.
+- Never panic (`unwrap`, `expect`, unchecked indexing) on untrusted input in handlers, parsers, or CLI/GUI code.
+- Return RFC 9457 Problem Details (`application/problem+json`) for all `mdm-api` errors; never leak internal SQL or stack errors to clients.
+- Use pure-Rust TLS (`rustls`), never `openssl-sys`.
+- Keep all functional testing strictly inside the isolated QEMU/KVM VMs (`just e2e-qemu`); **never mutate host packages, systemd units, or host networking**.
