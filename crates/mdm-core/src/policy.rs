@@ -482,6 +482,7 @@ mod tests {
                 target_os_version: Some("fedora-45".to_owned()),
                 policies: BTreeMap::from([("firewall".to_owned(), "enabled".to_owned())]),
                 packages: vec!["mdm-service".to_owned()],
+                managed_repos: Vec::new(),
             },
         }
     }

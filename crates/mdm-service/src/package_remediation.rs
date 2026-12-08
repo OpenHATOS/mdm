@@ -256,6 +256,7 @@ mod tests {
                 "-telnet".to_owned(),
                 "curl=8.11.0-1.fc45".to_owned(),
             ],
+            managed_repos: Vec::new(),
         };
 
         let exec = MockExecutor {
@@ -301,6 +302,7 @@ mod tests {
                 ),
             ]),
             packages: Vec::new(),
+            managed_repos: Vec::new(),
         };
 
         let exec = MockExecutor::default();

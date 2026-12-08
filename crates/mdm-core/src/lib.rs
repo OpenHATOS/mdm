@@ -3,10 +3,12 @@
 pub mod mtls;
 pub mod packages;
 pub mod policy;
+pub mod repo_audit;
 
 pub use mtls::*;
 pub use packages::*;
 pub use policy::*;
+pub use repo_audit::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -287,6 +289,9 @@ pub struct DeviceSpec {
     /// Desired installed package or application identifiers.
     #[serde(default)]
     pub packages: Vec<String>,
+    /// Declarative corporate RPM repository definitions.
+    #[serde(default)]
+    pub managed_repos: Vec<ManagedRepoSpec>,
 }
 
 /// Observed state reported by a device agent.
@@ -316,6 +321,9 @@ pub struct DeviceStatus {
     /// Whether a reboot is required (e.g., pending kernel or critical library update).
     #[serde(default)]
     pub reboot_required: bool,
+    /// RPM 6.1 signature and `/usr` vs `/etc` repository audit report.
+    #[serde(default)]
+    pub repo_audit: Option<RepoAuditReport>,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -520,6 +528,7 @@ mod tests {
                 target_os_version: Some("fedora-45".to_owned()),
                 policies: BTreeMap::from([("firewall".to_owned(), "enabled".to_owned())]),
                 packages: vec!["mdm-service".to_owned()],
+                managed_repos: Vec::new(),
             },
             status: DeviceStatus {
                 os_version: "Fedora Linux 45 (Workstation Edition)".to_owned(),
@@ -536,6 +545,7 @@ mod tests {
                 applied_policy_sequence: Some(1),
                 tamper_events: Vec::new(),
                 reboot_required: false,
+                repo_audit: None,
             },
         };
 

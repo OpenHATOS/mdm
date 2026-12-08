@@ -1253,6 +1253,7 @@ async fn enroll_csr(
         applied_policy_sequence: None,
         tamper_events: Vec::new(),
         reboot_required: false,
+        repo_audit: None,
     };
 
     let (enrollment, _, _) = upsert_synced_device(
@@ -1625,6 +1626,7 @@ mod tests {
                 applied_policy_sequence: None,
                 tamper_events: Vec::new(),
                 reboot_required: false,
+                repo_audit: None,
             },
             packages: Some(inv),
             tamper_events: Vec::new(),
@@ -1705,6 +1707,7 @@ mod tests {
                 applied_policy_sequence: None,
                 tamper_events: Vec::new(),
                 reboot_required: false,
+                repo_audit: None,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -1770,6 +1773,7 @@ mod tests {
                     applied_policy_sequence: None,
                     tamper_events: Vec::new(),
                     reboot_required: false,
+                    repo_audit: None,
                 },
                 packages: None,
                 tamper_events: Vec::new(),
@@ -1851,6 +1855,7 @@ mod tests {
                 applied_policy_sequence: None,
                 tamper_events: Vec::new(),
                 reboot_required: false,
+                repo_audit: None,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -1896,6 +1901,7 @@ mod tests {
                 applied_policy_sequence: None,
                 tamper_events: Vec::new(),
                 reboot_required: false,
+                repo_audit: None,
             },
             packages: None,
             tamper_events: Vec::new(),
