@@ -257,6 +257,7 @@ mod tests {
                 "curl=8.11.0-1.fc45".to_owned(),
             ],
             managed_repos: Vec::new(),
+            flatpak: None,
         };
 
         let exec = MockExecutor {
@@ -303,6 +304,7 @@ mod tests {
             ]),
             packages: Vec::new(),
             managed_repos: Vec::new(),
+            flatpak: None,
         };
 
         let exec = MockExecutor::default();

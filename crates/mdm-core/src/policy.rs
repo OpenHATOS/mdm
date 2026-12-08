@@ -483,6 +483,7 @@ mod tests {
                 policies: BTreeMap::from([("firewall".to_owned(), "enabled".to_owned())]),
                 packages: vec!["mdm-service".to_owned()],
                 managed_repos: Vec::new(),
+                flatpak: None,
             },
         }
     }

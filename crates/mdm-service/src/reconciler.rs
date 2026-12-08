@@ -260,6 +260,7 @@ mod tests {
             ]),
             packages: vec!["mdm-service".to_owned(), "missing-pkg".to_owned()],
             managed_repos: Vec::new(),
+            flatpak: None,
         };
 
         let ctx = ReconcileContext {

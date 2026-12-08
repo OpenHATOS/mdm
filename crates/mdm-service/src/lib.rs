@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod fedora_packages;
+pub mod flatpak;
 pub mod identity;
 pub mod package_remediation;
 pub mod reconciler;
@@ -25,9 +26,9 @@ use identity::DeviceIdentityStore;
 use mdm_core::{
     CertRenewRequest, CertRenewResponse, ClientCertBundle, CsrEnrollRequest, CsrEnrollResponse,
     DeviceId, DeviceIdentityKey, DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState,
-    FormFactor, PackageInventory, PackageSummary, Platform, PolicyKeyRing, ProblemDetails,
-    SignedPolicyBundle, SyncRequest, SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey,
-    UnenrollVerifyRequest,
+    FlatpakInventory, FormFactor, PackageInventory, PackageSummary, Platform, PolicyKeyRing,
+    ProblemDetails, SignedPolicyBundle, SyncRequest, SyncResponse, TamperEvent, TamperEventKind,
+    TrustedPolicyKey, UnenrollVerifyRequest,
 };
 use mdm_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome, UnenrollOutcome, UnenrollRequest};
 use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
@@ -112,6 +113,7 @@ struct InnerState {
     enrollment_token: Option<String>,
     last_sync: Option<DateTime<Utc>>,
     packages: Option<PackageInventory>,
+    flatpak: Option<FlatpakInventory>,
     active_bundle: Option<SignedPolicyBundle>,
     last_policy_sequence: u64,
     client_cert: Option<ClientCertBundle>,
@@ -207,6 +209,7 @@ impl ServiceState {
                 tamper_events: Vec::new(),
                 reboot_required: false,
                 repo_audit: None,
+                flatpak_summary: None,
             },
         };
 
@@ -217,6 +220,7 @@ impl ServiceState {
                 enrollment_token: enrollment_token.clone(),
                 last_sync: None,
                 packages: None,
+                flatpak: None,
                 active_bundle,
                 last_policy_sequence,
                 client_cert,
@@ -339,11 +343,12 @@ impl ServiceState {
                 &package_remediation::SystemDnf5Executor,
             );
             let repo_audit = repo_audit::collect_local_repo_audit(None);
-            (inv, reboot, repo_audit)
+            let flatpak_inv = flatpak::collect_local_flatpak_inventory();
+            (inv, reboot, repo_audit, flatpak_inv)
         })
         .await;
         match collected {
-            Ok((Ok(inventory), reboot_required, repo_audit_report)) => {
+            Ok((Ok(inventory), reboot_required, repo_audit_report, flatpak_inv)) => {
                 let mut guard = self.inner.write().await;
                 guard.device.status.package_summary = inventory.summary.clone();
                 guard.device.status.compliant =
@@ -351,9 +356,11 @@ impl ServiceState {
                 guard.device.status.last_seen = inventory.collected_at;
                 guard.device.status.reboot_required = reboot_required;
                 guard.device.status.repo_audit = Some(repo_audit_report);
+                guard.device.status.flatpak_summary = Some(flatpak_inv.summary.clone());
                 guard.packages = Some(inventory);
+                guard.flatpak = Some(flatpak_inv);
             }
-            Ok((Err(err), _, _)) => {
+            Ok((Err(err), _, _, _)) => {
                 tracing::warn!(%err, "package inventory collection failed");
             }
             Err(err) => {
@@ -503,6 +510,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/status", get(get_status))
         .route("/v1/packages", get(get_packages))
+        .route("/v1/flatpaks", get(get_flatpaks))
         .route("/v1/enroll", post(enroll))
         .route("/v1/sync", post(trigger_sync))
         .route("/v1/unenroll", post(unenroll))
@@ -617,6 +625,14 @@ async fn get_packages(
         inv.installed.clear();
         inv.updates.retain(|u| u.advisory_id.is_some());
     }
+    Json(inv)
+}
+
+async fn get_flatpaks(State(state): State<ServiceState>) -> Json<FlatpakInventory> {
+    let guard = state.inner.read().await;
+    let inv = guard.flatpak.clone().unwrap_or_else(|| {
+        FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new())
+    });
     Json(inv)
 }
 
@@ -926,6 +942,7 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<S
         status: guard.device.status.clone(),
         packages: guard.packages.clone(),
         tamper_events: guard.device.status.tamper_events.clone(),
+        flatpak: guard.flatpak.clone(),
     };
     (
         payload,
@@ -1278,6 +1295,7 @@ mod tests {
             policies: BTreeMap::from([("agent".to_owned(), "mdm-serviced".to_owned())]),
             packages: Vec::new(),
             managed_repos: Vec::new(),
+            flatpak: None,
         };
         let valid_bundle = sign_test_bundle(&signing_key, device_id, 2, valid_spec.clone());
 
@@ -1293,6 +1311,7 @@ mod tests {
                 policies: BTreeMap::new(),
                 packages: Vec::new(),
                 managed_repos: Vec::new(),
+                flatpak: None,
             },
         );
 
@@ -1388,6 +1407,7 @@ mod tests {
             policies: BTreeMap::from([("firewall".to_owned(), "enabled".to_owned())]),
             packages: Vec::new(),
             managed_repos: Vec::new(),
+            flatpak: None,
         };
         let bundle = signing_key
             .sign(&mdm_core::PolicyBundlePayload {

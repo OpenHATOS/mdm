@@ -144,6 +144,30 @@
           </tbody>
         </table>
       </div>
+
+      <div v-if="flatpaks && flatpaks.apps.length > 0" class="card">
+        <h2>Flatpak Applications ({{ flatpaks.apps.length }})</h2>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>App ID</th>
+              <th>Name</th>
+              <th>Version</th>
+              <th>Remote</th>
+              <th>Scope</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="app in flatpaks.apps" :key="`${app.installation}-${app.app_id}`">
+              <td><code>{{ app.app_id }}</code></td>
+              <td>{{ app.name }}</td>
+              <td>{{ app.version }}</td>
+              <td>{{ app.origin }}</td>
+              <td>{{ app.installation }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 </template>
@@ -151,7 +175,7 @@
 <script setup lang="ts">
 const route = useRoute()
 const id = computed(() => String(route.params.id))
-const { getDevice, getDevicePackages } = useMdmApi()
+const { getDevice, getDevicePackages, getDeviceFlatpaks } = useMdmApi()
 
 const searchQuery = ref('')
 const viewMode = ref<'updates' | 'security' | 'installed'>('updates')
@@ -164,6 +188,11 @@ const { data: device, pending, error } = await useAsyncData(
 const { data: packages } = await useAsyncData(
   () => `device-packages-${id.value}`,
   () => getDevicePackages(id.value),
+)
+
+const { data: flatpaks } = await useAsyncData(
+  () => `device-flatpaks-${id.value}`,
+  () => getDeviceFlatpaks(id.value),
 )
 
 const filteredUpdates = computed(() => {

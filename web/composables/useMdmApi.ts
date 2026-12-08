@@ -1,4 +1,4 @@
-import type { DeviceListResponse, DeviceRecord, PackageInventory } from '~/types/mdm'
+import type { DeviceListResponse, DeviceRecord, FlatpakInventory, PackageInventory } from '~/types/mdm'
 
 export function useMdmApi() {
   const config = useRuntimeConfig()
@@ -25,6 +25,10 @@ export function useMdmApi() {
     return $fetch<PackageInventory>(`${baseUrl}/api/v1/devices/${encodeURIComponent(id)}/packages${qs}`)
   }
 
+  async function getDeviceFlatpaks(id: string): Promise<FlatpakInventory> {
+    return $fetch<FlatpakInventory>(`${baseUrl}/api/v1/devices/${encodeURIComponent(id)}/flatpaks`)
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -34,6 +38,7 @@ export function useMdmApi() {
     listDevices,
     getDevice,
     getDevicePackages,
+    getDeviceFlatpaks,
     checkHealth,
   }
 }
