@@ -6,6 +6,7 @@
 
 pub mod admin_auth;
 mod checks_store;
+mod packs;
 
 pub use admin_auth::{OidcConfig, RouteZone, ensure_bootstrap_token, route_classification};
 
@@ -122,6 +123,7 @@ struct MemoryStore {
     recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
     admin_auth: admin_auth::AdminAuthMemory,
     checks: checks_store::MemoryChecksState,
+    packs: packs::MemoryPacksState,
 }
 
 #[derive(Debug, Clone)]
@@ -344,6 +346,10 @@ pub enum ApiError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// Semantic validation failed (RFC 9457 `422 Unprocessable Entity`).
+    #[error("unprocessable entity: {0}")]
+    Unprocessable(String),
+
     /// Internal database or serialization error (never leaked verbatim to clients).
     #[error("internal server error")]
     Internal,
@@ -374,6 +380,12 @@ impl IntoResponse for ApiError {
                 StatusCode::NOT_FOUND,
                 "https://openhatos.org/problems/not-found",
                 "Not Found",
+                msg,
+            ),
+            Self::Unprocessable(msg) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "https://openhatos.org/problems/unprocessable-entity",
+                "Unprocessable Entity",
                 msg,
             ),
             Self::Internal => (
@@ -463,11 +475,29 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/admin/audit", get(admin_auth::list_admin_audit))
         .route("/api/v1/checks", get(checks_store::list_check_catalog))
         .route(
+            "/api/v1/packs",
+            get(packs::list_packs).post(packs::create_pack),
+        )
+        .route(
+            "/api/v1/packs/{id}",
+            get(packs::get_pack)
+                .put(packs::update_pack)
+                .delete(packs::delete_pack),
+        )
+        .route(
             "/api/v1/fleet/compliance",
             get(checks_store::get_fleet_compliance),
         )
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", get(get_device))
+        .route(
+            "/api/v1/devices/{id}/assignment",
+            axum::routing::put(packs::assign_device_pack),
+        )
+        .route(
+            "/api/v1/devices/{id}/spec",
+            axum::routing::put(packs::update_device_spec),
+        )
         .route(
             "/api/v1/devices/{id}/checks",
             get(checks_store::get_device_checks),
@@ -3386,5 +3416,160 @@ mod tests {
         assert_eq!(report.counts_by_state.at_risk, 2);
         assert_eq!(report.top_failing_checks.len(), 5);
         assert_eq!(report.top_failing_checks[0].failing_devices, 2);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests catalog param validation (422), pack assignment, and signed bundle resolution"
+    )]
+    async fn assign_pack_validates_params_resolves_checks_and_writes_audit() {
+        let state = AppState::default();
+        if let DeviceStore::Memory(mem) = &state.store {
+            let mut guard = mem.write().await;
+            let cid = mdm_core::CheckId::parse("updates.security_pending").expect("id");
+            guard.checks.catalog.insert(
+                cid.clone(),
+                mdm_core::CheckDefinition {
+                    id: cid,
+                    title: "Pending security updates".to_owned(),
+                    description: "Checks security updates".to_owned(),
+                    area: "updates".to_owned(),
+                    severity: mdm_core::Severity::High,
+                    default_mode: mdm_core::CheckMode::Report,
+                    remediation_kind: mdm_core::RemediationKind::Automatic,
+                    remediation_hint: "Run dnf5 upgrade".to_owned(),
+                    requires_confirmation: false,
+                    reboot_required: false,
+                    params: vec![mdm_core::ParamSpec {
+                        name: "max_age_days".to_owned(),
+                        description: "Max days".to_owned(),
+                        kind: mdm_core::ParamType::Int,
+                        default: mdm_core::ParamValue::Int(7),
+                        min: Some(0),
+                        max: Some(90),
+                        allowed_values: Vec::new(),
+                    }],
+                    references: Vec::new(),
+                },
+            );
+            for name in [
+                "updates.reboot_pending",
+                "packages.repo_signatures",
+                "flatpak.remotes_allowed",
+                "firmware.updates_pending",
+                "firmware.hsi_level",
+            ] {
+                let id = mdm_core::CheckId::parse(name).expect("id");
+                guard.checks.catalog.insert(
+                    id.clone(),
+                    mdm_core::CheckDefinition {
+                        id,
+                        title: name.to_owned(),
+                        description: name.to_owned(),
+                        area: "test".to_owned(),
+                        severity: mdm_core::Severity::Medium,
+                        default_mode: mdm_core::CheckMode::Report,
+                        remediation_kind: mdm_core::RemediationKind::Manual,
+                        remediation_hint: "fix".to_owned(),
+                        requires_confirmation: false,
+                        reboot_required: false,
+                        params: Vec::new(),
+                        references: Vec::new(),
+                    },
+                );
+            }
+        }
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "pack-host-01").await;
+
+        let bad_assign = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/devices/{device_id}/assignment"))
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::DeviceAssignmentRequest {
+                            pack_id: "recommended".to_owned(),
+                            overrides: vec![mdm_core::CheckOverride {
+                                check_id: mdm_core::CheckId::parse("updates.security_pending")
+                                    .expect("id"),
+                                mode: Some(mdm_core::CheckMode::Enforce),
+                                severity: None,
+                                params: BTreeMap::from([(
+                                    "max_age_days".to_owned(),
+                                    mdm_core::ParamValue::Int(999),
+                                )]),
+                            }],
+                            maintenance_window_utc: None,
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(bad_assign.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let ok_assign = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/devices/{device_id}/assignment"))
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::DeviceAssignmentRequest {
+                            pack_id: "recommended".to_owned(),
+                            overrides: vec![mdm_core::CheckOverride {
+                                check_id: mdm_core::CheckId::parse("flatpak.remotes_allowed")
+                                    .expect("id"),
+                                mode: Some(mdm_core::CheckMode::Enforce),
+                                severity: None,
+                                params: BTreeMap::new(),
+                            }],
+                            maintenance_window_utc: Some("02:00-04:00".to_owned()),
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(ok_assign.status(), StatusCode::OK);
+
+        let sync_req = build_test_sync_req(device_id, "pack-host-01");
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&sync_req).expect("json")))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(sync_resp.status(), StatusCode::OK);
+        let parsed_sync: SyncResponse = serde_json::from_slice(
+            &axum::body::to_bytes(sync_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("sync");
+        assert!(parsed_sync.signed_bundle.is_some());
+        assert!(parsed_sync.spec.checks.iter().any(|c| {
+            c.check_id.as_str() == "flatpak.remotes_allowed"
+                && c.mode == mdm_core::CheckMode::Enforce
+        }));
     }
 }

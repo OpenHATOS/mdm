@@ -2,6 +2,8 @@ import type {
   AdminSessionInfo,
   BootstrapCompleteRequest,
   CheckDefinition,
+  DeviceAssignment,
+  DeviceAssignmentRequest,
   DeviceChecksResponse,
   DeviceListResponse,
   DeviceRecord,
@@ -11,6 +13,7 @@ import type {
   PackageInventory,
   PasskeyAssertionRequest,
   PasskeyChallengeResponse,
+  StoredCheckPack,
 } from '~/types/mdm'
 
 export function useMdmApi() {
@@ -117,6 +120,20 @@ export function useMdmApi() {
     return apiFetch<FleetComplianceReport>('/api/v1/fleet/compliance')
   }
 
+  async function listPacks(): Promise<StoredCheckPack[]> {
+    return apiFetch<StoredCheckPack[]>('/api/v1/packs')
+  }
+
+  async function assignDevicePack(
+    id: string,
+    payload: DeviceAssignmentRequest,
+  ): Promise<DeviceAssignment> {
+    return apiFetch<DeviceAssignment>(`/api/v1/devices/${encodeURIComponent(id)}/assignment`, {
+      method: 'PUT',
+      body: payload,
+    })
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -138,6 +155,8 @@ export function useMdmApi() {
     listCheckCatalog,
     getDeviceChecks,
     getFleetCompliance,
+    listPacks,
+    assignDevicePack,
     checkHealth,
   }
 }

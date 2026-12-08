@@ -45,6 +45,60 @@
         </dl>
       </div>
 
+      <div v-if="packs && packs.length > 0" class="card">
+        <h2>Check Pack Assignment</h2>
+        <div class="pack-controls">
+          <label>
+            Selected Pack
+            <select v-model="selectedPackId">
+              <option v-for="p in packs" :key="p.id" :value="p.id">
+                {{ p.name }} (v{{ p.version }}){{ p.builtin ? ' [Built-in]' : ' [Custom]' }}
+              </option>
+            </select>
+          </label>
+          <label>
+            Maintenance Window (UTC)
+            <input v-model="maintenanceWindow" type="text" placeholder="02:00-04:00">
+          </label>
+        </div>
+
+        <table v-if="selectedPack" class="data-table" style="margin-top: 0.75rem;">
+          <thead>
+            <tr>
+              <th>Check</th>
+              <th>Pack Default</th>
+              <th>Override Mode</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="entry in selectedPack.entries" :key="entry.check_id">
+              <td><code>{{ entry.check_id }}</code></td>
+              <td>{{ entry.mode }}</td>
+              <td>
+                <select v-model="modeOverrides[entry.check_id]">
+                  <option :value="entry.mode">default ({{ entry.mode }})</option>
+                  <option value="off">off</option>
+                  <option value="report">report</option>
+                  <option value="enforce">enforce</option>
+                </select>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div v-if="pendingDiff.length > 0" style="margin-top: 0.75rem;">
+          <strong>What changes:</strong>
+          <ul>
+            <li v-for="line in pendingDiff" :key="line">{{ line }}</li>
+          </ul>
+        </div>
+
+        <p v-if="assignMessage" style="margin-top: 0.5rem;">{{ assignMessage }}</p>
+        <button type="button" :disabled="savingAssignment" style="margin-top: 0.75rem;" @click="saveAssignment">
+          {{ savingAssignment ? 'Saving...' : 'Save Pack Assignment' }}
+        </button>
+      </div>
+
       <div v-if="failingChecks.length > 0" class="card security-card">
         <h2>Failing Security Checks ({{ failingChecks.length }})</h2>
         <table class="data-table">
@@ -278,6 +332,8 @@ const {
   getDeviceFirmware,
   getDeviceChecks,
   listCheckCatalog,
+  listPacks,
+  assignDevicePack,
 } = useMdmApi()
 
 const searchQuery = ref('')
@@ -312,6 +368,54 @@ const { data: checkCatalog } = await useAsyncData(
   'check-catalog',
   () => listCheckCatalog(),
 )
+
+const { data: packs } = await useAsyncData('check-packs', () => listPacks())
+const selectedPackId = ref('recommended')
+const maintenanceWindow = ref('')
+const modeOverrides = reactive<Record<string, 'off' | 'report' | 'enforce'>>({})
+const savingAssignment = ref(false)
+const assignMessage = ref<string | null>(null)
+
+const selectedPack = computed(() =>
+  (packs.value ?? []).find(p => p.id === selectedPackId.value) ?? null,
+)
+
+const pendingDiff = computed(() => {
+  if (!selectedPack.value) return []
+  const changes: string[] = [`Pack: ${selectedPack.value.name} (${selectedPack.value.version})`]
+  for (const entry of selectedPack.value.entries) {
+    const nextMode = modeOverrides[entry.check_id]
+    if (nextMode && nextMode !== entry.mode) {
+      changes.push(`${entry.check_id}: ${entry.mode} -> ${nextMode}`)
+    }
+  }
+  return changes
+})
+
+async function saveAssignment() {
+  if (!selectedPack.value) return
+  savingAssignment.value = true
+  assignMessage.value = null
+  try {
+    const overrides = selectedPack.value.entries
+      .filter(e => modeOverrides[e.check_id] && modeOverrides[e.check_id] !== e.mode)
+      .map(e => ({
+        check_id: e.check_id,
+        mode: modeOverrides[e.check_id],
+        params: {},
+      }))
+    await assignDevicePack(id.value, {
+      pack_id: selectedPack.value.id,
+      overrides,
+      maintenance_window_utc: maintenanceWindow.value.trim() || null,
+    })
+    assignMessage.value = 'Assignment saved. Next sync will deliver the signed bundle.'
+  } catch (err: unknown) {
+    assignMessage.value = err instanceof Error ? err.message : 'Failed to save assignment.'
+  } finally {
+    savingAssignment.value = false
+  }
+}
 
 const failingChecks = computed(() =>
   (deviceChecks.value?.results ?? []).filter(r => r.status !== 'pass' && r.status !== 'not_applicable'),
