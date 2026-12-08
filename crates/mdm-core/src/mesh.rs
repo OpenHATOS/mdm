@@ -356,6 +356,37 @@ pub fn verify_network_map(
     keyring.verify_raw(&map.key_id, &bytes, &map.signature_b64)
 }
 
+/// Request to issue a short-lived internal TLS leaf certificate for a `MagicDNS` FQDN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshCertRequest {
+    /// Authenticated requesting device ID.
+    pub device_id: DeviceId,
+    /// Requested `MagicDNS` FQDN (e.g., `ws-01.mesh.internal`).
+    pub fqdn: String,
+    /// Base64-encoded 32-byte Ed25519 public key for the leaf cert.
+    pub public_key_b64: String,
+    /// Requested validity period in hours (clamped to `1..=168`, default `24`).
+    #[serde(default)]
+    pub ttl_hours: Option<i64>,
+}
+
+/// Issued short-lived internal TLS certificate + CA chain + expiration timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshCertResponse {
+    /// Unique certificate serial/ID.
+    pub cert_id: String,
+    /// Device owning the certificate.
+    pub device_id: DeviceId,
+    /// Certified FQDN.
+    pub fqdn: String,
+    /// Leaf certificate PEM.
+    pub cert_pem: String,
+    /// Org CA certificate PEM.
+    pub ca_pem: String,
+    /// UTC expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+}
+
 fn validate_dns_label(label: &str) -> Result<(), MeshValidationError> {
     if label.is_empty()
         || label.len() > 63

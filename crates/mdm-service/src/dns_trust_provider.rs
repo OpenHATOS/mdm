@@ -300,6 +300,18 @@ mod tests {
             CheckStatus::Pass
         );
 
+        // Internal MDM CA anchor installed via #29/#39 is recognized as managed by `trust.unmanaged_cas`.
+        let _ = std::fs::remove_file(anchors.join("rogue-ca.pem"));
+        std::fs::write(anchors.join("mdm-internal-ca.pem"), b"cert").expect("write managed ca");
+        assert_eq!(
+            provider
+                .evaluate(&trust_id, &BTreeMap::new(), &ctx)
+                .await
+                .expect("eval managed ca")
+                .status,
+            CheckStatus::Pass
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

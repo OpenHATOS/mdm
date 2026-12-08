@@ -455,6 +455,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/enroll/code", post(enrollment::enroll_with_code))
         .route("/api/v1/mesh/register", post(mesh::register_mesh_node))
         .route("/api/v1/mesh/map/{id}", get(mesh::get_network_map))
+        .route("/api/v1/mesh/certs", post(mesh::issue_mesh_cert))
         .route("/api/v1/enroll/renew", post(renew_cert))
         .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
         .route(
@@ -649,6 +650,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             "/api/v1/mesh/grants/{id}",
             axum::routing::delete(mesh::delete_grant),
         )
+        .route("/api/v1/mesh/certs", get(mesh::list_mesh_certs))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin_auth::require_admin_session,

@@ -7,9 +7,9 @@ use axum::{
 use chrono::Utc;
 use mdm_core::{
     AccessGrant, AdminSessionInfo, CheckId, CompiledPacketRule, DeviceId, DnsRecord,
-    MeshNodeConfig, MeshProvider, MeshRegisterRequest, NetworkMapPayload, PrivateResource,
-    PrivateResourceKind, SignedNetworkMap, allocate_overlay_ips,
-    resolve_excepted_checks_for_device, sign_network_map,
+    MeshCertRequest, MeshCertResponse, MeshNodeConfig, MeshProvider, MeshRegisterRequest,
+    NetworkMapPayload, PrivateResource, PrivateResourceKind, SignedNetworkMap,
+    allocate_overlay_ips, resolve_excepted_checks_for_device, sign_network_map,
 };
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -30,6 +30,7 @@ pub(crate) struct MemoryMeshState {
     pub resources: HashMap<String, PrivateResource>,
     pub grants: HashMap<String, AccessGrant>,
     pub approved_subnets: HashMap<DeviceId, Vec<String>>,
+    pub certs: Vec<MeshCertResponse>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -426,6 +427,83 @@ pub(crate) async fn delete_grant(
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Issues a short-lived internal TLS certificate for an authorized `MagicDNS` FQDN (`POST /api/v1/mesh/certs`).
+///
+/// # Errors
+///
+/// Returns [`ApiError::Forbidden`] if the device is not authorized for `req.fqdn`.
+pub(crate) async fn issue_mesh_cert(
+    State(state): State<AppState>,
+    Json(req): Json<MeshCertRequest>,
+) -> Result<(StatusCode, Json<MeshCertResponse>), ApiError> {
+    let fqdn = req.fqdn.trim().to_ascii_lowercase();
+    if fqdn.is_empty() || !fqdn.ends_with(".mesh.internal") {
+        return Err(ApiError::BadRequest(
+            "fqdn must end with .mesh.internal".to_owned(),
+        ));
+    }
+    let authorized = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let Some(node) = guard.mesh.nodes.get(&req.device_id) else {
+                return Err(ApiError::NotFound(format!(
+                    "mesh node {} not found",
+                    req.device_id
+                )));
+            };
+            let own_fqdn = format!("{}.mesh.internal", node.magic_dns_label);
+            fqdn == own_fqdn
+        }
+        DeviceStore::Postgres(_) => false,
+    };
+    if !authorized {
+        return Err(ApiError::Forbidden(format!(
+            "device {} is not authorized for certificate FQDN '{fqdn}'",
+            req.device_id
+        )));
+    }
+    let ttl = req.ttl_hours.unwrap_or(24);
+    let (cert_pem, expires_at) = state
+        .device_ca
+        .issue_dns_server_cert_b64(&fqdn, &req.public_key_b64, ttl)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let resp = MeshCertResponse {
+        cert_id: uuid::Uuid::new_v4().to_string(),
+        device_id: req.device_id,
+        fqdn: fqdn.clone(),
+        cert_pem,
+        ca_pem: state.device_ca.ca_cert_pem().to_owned(),
+        expires_at,
+    };
+    if let DeviceStore::Memory(mem) = &state.store {
+        let mut guard = mem.write().await;
+        guard.mesh.certs.push(resp.clone());
+    }
+    fleet::record_fleet_audit(
+        &state.store,
+        Some(req.device_id),
+        "mesh_cert",
+        &req.device_id.to_string(),
+        &format!("issued short-lived internal TLS cert for {fqdn}"),
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+/// Lists issued short-lived internal TLS certificates (admin-only).
+pub(crate) async fn list_mesh_certs(
+    State(state): State<AppState>,
+    Extension(_session): Extension<AdminSessionInfo>,
+) -> Result<Json<Vec<MeshCertResponse>>, ApiError> {
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            Ok(Json(guard.mesh.certs.clone()))
+        }
+        DeviceStore::Postgres(_) => Ok(Json(Vec::new())),
+    }
 }
 
 fn sanitize_dns_label(hostname: &str) -> String {

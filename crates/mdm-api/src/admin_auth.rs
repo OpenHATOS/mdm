@@ -1181,6 +1181,7 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ("/api/v1/enroll/code", RouteZone::Device),
         ("/api/v1/mesh/register", RouteZone::Device),
         ("/api/v1/mesh/map/{id}", RouteZone::Device),
+        ("/api/v1/mesh/certs", RouteZone::Device),
         ("/api/v1/enroll/renew", RouteZone::Device),
         ("/api/v1/devices/{id}/unenroll", RouteZone::Device),
         (
