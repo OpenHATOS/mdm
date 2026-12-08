@@ -485,6 +485,7 @@ mod tests {
                 managed_repos: Vec::new(),
                 flatpak: None,
                 require_disk_encryption: false,
+                checks: Vec::new(),
             },
         }
     }
@@ -628,5 +629,29 @@ mod tests {
             TrustedPolicyKey::parse_list(&format!("k1:{}", BASE64_STANDARD.encode([1u8; 16])))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn modifying_checks_without_resigning_fails_verification() {
+        let key = PolicySigningKey::generate("k1").expect("generate key");
+        let ring = PolicyKeyRing::from_keys(&[key.public_key()]).expect("build keyring");
+        let device_id = DeviceId::new();
+        let mut bundle = key
+            .sign(&sample_payload(device_id, 1))
+            .expect("sign payload");
+
+        let mut altered = sample_payload(device_id, 1);
+        altered.spec.checks.push(crate::ResolvedCheck {
+            check_id: crate::CheckId::parse("disk.luks_enabled").expect("id"),
+            mode: crate::CheckMode::Enforce,
+            params: BTreeMap::new(),
+        });
+        bundle.payload_b64 =
+            BASE64_STANDARD.encode(serde_json::to_vec(&altered).expect("serialize"));
+
+        let err = ring
+            .verify(&bundle, device_id, 0, Utc::now())
+            .expect_err("tampered checks must fail verification");
+        assert_eq!(err, PolicyBundleError::InvalidSignature);
     }
 }
