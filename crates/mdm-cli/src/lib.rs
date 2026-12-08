@@ -3,7 +3,10 @@
 //! Communicates with the local `mdm-serviced` daemon over IPC.
 
 use clap::{Parser, Subcommand};
-use mdm_ipc::{DEFAULT_SERVICE_URL, EnrollRequest, LocalServiceClient};
+use mdm_ipc::{
+    DEFAULT_SERVICE_URL, EnrollRequest, LocalServiceClient, Oo7SecretServiceStore,
+    UserSecretStore as _,
+};
 use std::fmt::Write as _;
 
 /// Command-line interface for managing a device via the local `OpenHATOS` MDM service.
@@ -95,8 +98,14 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
         }
         Command::Enroll { api_url } => {
-            // Read optional enrollment token from env rather than CLI args to avoid leaking secrets in process listings.
-            let enrollment_token = std::env::var("MDM_ENROLLMENT_TOKEN").ok();
+            // Read optional enrollment token from env or oo7 Secret Service rather than CLI args
+            // to avoid leaking secrets in process listings.
+            let enrollment_token = std::env::var("MDM_ENROLLMENT_TOKEN").ok().or_else(|| {
+                Oo7SecretServiceStore
+                    .get_secret("enrollment_token")
+                    .ok()
+                    .flatten()
+            });
             let status = client
                 .enroll(&EnrollRequest {
                     api_url,
