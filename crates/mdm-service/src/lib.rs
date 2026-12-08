@@ -14,6 +14,7 @@ pub mod firmware;
 pub mod flatpak;
 pub mod guardrails;
 pub mod identity;
+pub mod network_provider;
 pub mod package_remediation;
 pub mod posture_provider;
 pub mod providers;
@@ -258,6 +259,7 @@ impl ServiceState {
         check_engine.register(Arc::new(firewall_provider::FirewallCheckProvider));
         check_engine.register(Arc::new(usb_provider::UsbCheckProvider));
         check_engine.register(Arc::new(desktop_provider::DesktopCheckProvider));
+        check_engine.register(Arc::new(network_provider::NetworkCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
