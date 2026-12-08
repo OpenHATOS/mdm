@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod checks;
 pub mod fedora_packages;
+pub mod firewall_provider;
 pub mod firmware;
 pub mod flatpak;
 pub mod guardrails;
@@ -251,6 +252,7 @@ impl ServiceState {
             storage_provider::DiskEncryptionCheckProvider::new(Arc::clone(&disk_posture_cache)),
         ));
         check_engine.register(Arc::new(posture_provider::PostureCheckProvider));
+        check_engine.register(Arc::new(firewall_provider::FirewallCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
@@ -1432,6 +1434,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            host_isolation: None,
         };
         let valid_bundle = sign_test_bundle(&signing_key, device_id, 2, valid_spec.clone());
 
@@ -1450,6 +1453,7 @@ mod tests {
                 flatpak: None,
                 require_disk_encryption: false,
                 checks: Vec::new(),
+                host_isolation: None,
             },
         );
 
@@ -1548,6 +1552,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            host_isolation: None,
         };
         let bundle = signing_key
             .sign(&mdm_core::PolicyBundlePayload {

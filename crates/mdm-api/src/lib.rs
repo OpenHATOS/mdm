@@ -6,6 +6,7 @@
 
 pub mod admin_auth;
 mod checks_store;
+mod isolation;
 mod packs;
 
 pub use admin_auth::{OidcConfig, RouteZone, ensure_bootstrap_token, route_classification};
@@ -124,6 +125,7 @@ struct MemoryStore {
     admin_auth: admin_auth::AdminAuthMemory,
     checks: checks_store::MemoryChecksState,
     packs: packs::MemoryPacksState,
+    isolation: isolation::MemoryIsolationState,
 }
 
 #[derive(Debug, Clone)]
@@ -531,6 +533,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         )
         .route("/api/v1/devices/{id}/revoke", post(revoke_device))
         .route("/api/v1/devices/{id}/tamper-events", get(get_tamper_events))
+        .route(
+            "/api/v1/devices/{id}/isolate",
+            post(isolation::isolate_device),
+        )
+        .route(
+            "/api/v1/devices/{id}/isolate/release",
+            post(isolation::release_isolation),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin_auth::require_admin_session,
