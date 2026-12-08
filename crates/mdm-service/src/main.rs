@@ -72,6 +72,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(flag) = std::env::var("MDM_COLLECT_PACKAGES") {
         config.collect_packages = flag != "0" && !flag.eq_ignore_ascii_case("false");
     }
+    if let Ok(flag) = std::env::var("MDM_APPLY_REMEDIATION") {
+        config.apply_package_remediation = flag == "1" || flag.eq_ignore_ascii_case("true");
+    }
 
     serve(config).await?;
     Ok(())
