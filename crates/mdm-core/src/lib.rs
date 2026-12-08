@@ -1,11 +1,13 @@
 //! Shared domain models and declarative state types for `OpenHATOS` MDM.
 
+pub mod firmware;
 pub mod flatpak;
 pub mod mtls;
 pub mod packages;
 pub mod policy;
 pub mod repo_audit;
 
+pub use firmware::*;
 pub use flatpak::*;
 pub use mtls::*;
 pub use packages::*;
@@ -332,6 +334,9 @@ pub struct DeviceStatus {
     /// Compact Flatpak application/remote counts.
     #[serde(default)]
     pub flatpak_summary: Option<FlatpakSummary>,
+    /// Compact `fwupd` firmware and Host Security ID (HSI) summary.
+    #[serde(default)]
+    pub firmware_summary: Option<FirmwareSummary>,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -375,6 +380,9 @@ pub struct SyncRequest {
     /// Full Flatpak inventory, when collected.
     #[serde(default)]
     pub flatpak: Option<FlatpakInventory>,
+    /// Full `fwupd` hardware firmware inventory, when collected.
+    #[serde(default)]
+    pub firmware: Option<FirmwareInventory>,
 }
 
 /// Response returned by the remote Web API containing the latest desired state.
@@ -559,6 +567,7 @@ mod tests {
                 reboot_required: false,
                 repo_audit: None,
                 flatpak_summary: None,
+                firmware_summary: None,
             },
         };
 

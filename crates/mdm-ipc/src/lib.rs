@@ -5,7 +5,9 @@ pub mod secrets;
 pub use secrets::*;
 
 use chrono::{DateTime, Utc};
-use mdm_core::{DeviceRecord, EnrollmentState, FlatpakInventory, PackageInventory};
+use mdm_core::{
+    DeviceRecord, EnrollmentState, FirmwareInventory, FlatpakInventory, PackageInventory,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -222,6 +224,17 @@ impl LocalServiceClient {
     /// Returns [`IpcError`] on network failure or non-2xx responses.
     pub async fn flatpaks(&self) -> Result<FlatpakInventory, IpcError> {
         let url = format!("{}/v1/flatpaks", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches the latest local `fwupd` hardware firmware inventory and HSI level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn firmware(&self) -> Result<FirmwareInventory, IpcError> {
+        let url = format!("{}/v1/firmware", self.base_url);
         let resp = self.http.get(url).send().await?;
         parse_json_response(resp).await
     }

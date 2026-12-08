@@ -90,6 +90,29 @@ export interface FlatpakInventory {
   updates: FlatpakUpdate[]
 }
 
+export interface FirmwareDevice {
+  device_id: string
+  name: string
+  vendor: string
+  current_version: string
+  available_version: string | null
+  security_update: boolean
+  embargoed: boolean
+}
+
+export interface FirmwareSummary {
+  hsi_level: string | null
+  device_count: number
+  pending_updates: number
+  pending_security_updates: number
+}
+
+export interface FirmwareInventory {
+  collected_at: string
+  summary: FirmwareSummary
+  devices: FirmwareDevice[]
+}
+
 export interface DeviceStatus {
   os_version: string
   compliant: boolean
@@ -98,6 +121,7 @@ export interface DeviceStatus {
   facts: Record<string, string>
   reboot_required?: boolean
   flatpak_summary?: FlatpakSummary | null
+  firmware_summary?: FirmwareSummary | null
 }
 
 export interface DeviceRecord {
