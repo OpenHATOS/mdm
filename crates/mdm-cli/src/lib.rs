@@ -41,11 +41,14 @@ pub enum Command {
     Flatpaks,
     /// Display hardware firmware inventory, pending LVFS updates, and HSI level.
     Firmware,
-    /// Configure the local service to enroll with a remote `mdm-api` server.
+    /// Configure the local service to enroll with a remote `mdm-api` server using an enrollment code or `--api-url`.
     Enroll {
+        /// Compact enrollment code (`mdm-enroll:...`) generated from the admin console.
+        #[arg(value_name = "CODE")]
+        code: Option<String>,
         /// Base URL of the remote `mdm-api` server.
         #[arg(long)]
-        api_url: String,
+        api_url: Option<String>,
     },
     /// Trigger an immediate sync with the configured remote `mdm-api` server.
     Sync,
@@ -76,6 +79,10 @@ pub enum CliError {
     /// Local service IPC call failed.
     #[error(transparent)]
     Ipc(#[from] mdm_ipc::IpcError),
+
+    /// Invalid enrollment code or arguments.
+    #[error("{0}")]
+    InvalidArgs(String),
 
     /// Failed to serialize JSON output.
     #[error("failed to format JSON output: {0}")]
@@ -123,18 +130,30 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(format_firmware_output(&inv))
             }
         }
-        Command::Enroll { api_url } => {
-            // Read optional enrollment token from env or oo7 Secret Service rather than CLI args
-            // to avoid leaking secrets in process listings.
-            let enrollment_token = std::env::var("MDM_ENROLLMENT_TOKEN").ok().or_else(|| {
-                Oo7SecretServiceStore
-                    .get_secret("enrollment_token")
-                    .ok()
-                    .flatten()
-            });
+        Command::Enroll { code, api_url } => {
+            let (resolved_url, enrollment_token) = if let Some(raw_code) = code {
+                let bundle = mdm_core::EnrollmentCodeBundle::decode_compact(&raw_code)
+                    .map_err(CliError::InvalidArgs)?;
+                (bundle.api_url, Some(bundle.token))
+            } else {
+                let url = api_url.ok_or_else(|| {
+                    CliError::InvalidArgs(
+                        "provide either a compact enrollment <code> or --api-url <URL>".to_owned(),
+                    )
+                })?;
+                // Read optional enrollment token from env or oo7 Secret Service rather than CLI args
+                // to avoid leaking secrets in process listings.
+                let tok = std::env::var("MDM_ENROLLMENT_TOKEN").ok().or_else(|| {
+                    Oo7SecretServiceStore
+                        .get_secret("enrollment_token")
+                        .ok()
+                        .flatten()
+                });
+                (url, tok)
+            };
             let status = client
                 .enroll(&EnrollRequest {
-                    api_url,
+                    api_url: resolved_url,
                     enrollment_token,
                 })
                 .await?;
@@ -317,7 +336,9 @@ mod tests {
         let cli = Cli::try_parse_from(["mdm", "enroll", "--api-url", "https://mdm.example.com"])
             .expect("parse enroll");
         match cli.command {
-            Command::Enroll { api_url } => assert_eq!(api_url, "https://mdm.example.com"),
+            Command::Enroll { api_url, .. } => {
+                assert_eq!(api_url.as_deref(), Some("https://mdm.example.com"));
+            }
             _ => panic!("expected enroll command"),
         }
     }

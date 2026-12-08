@@ -5,6 +5,7 @@ import type {
   CheckDefinition,
   CheckException,
   CreateAlertChannelRequest,
+  CreateEnrollmentCodeRequest,
   CreateExceptionRequest,
   CreateRolloutRequest,
   DeviceAssignment,
@@ -14,6 +15,7 @@ import type {
   DeviceListResponse,
   DeviceRecord,
   EnqueueCommandRequest,
+  EnrollmentCodeView,
   FirmwareInventory,
   FlatpakInventory,
   FleetAuditEvent,
@@ -230,6 +232,25 @@ export function useMdmApi() {
     return apiFetch<InsuranceQuestionResult[]>('/api/v1/reports/questionnaire')
   }
 
+  async function listEnrollmentCodes(): Promise<EnrollmentCodeView[]> {
+    return apiFetch<EnrollmentCodeView[]>('/api/v1/enrollment-codes')
+  }
+
+  async function createEnrollmentCode(
+    payload: CreateEnrollmentCodeRequest,
+  ): Promise<EnrollmentCodeView> {
+    return apiFetch<EnrollmentCodeView>('/api/v1/enrollment-codes', {
+      method: 'POST',
+      body: payload,
+    })
+  }
+
+  async function revokeEnrollmentCode(codeId: string): Promise<void> {
+    return apiFetch<void>(`/api/v1/enrollment-codes/${encodeURIComponent(codeId)}`, {
+      method: 'DELETE',
+    })
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -268,6 +289,9 @@ export function useMdmApi() {
     createAlertChannel,
     testAlertChannel,
     getInsuranceQuestionnaire,
+    listEnrollmentCodes,
+    createEnrollmentCode,
+    revokeEnrollmentCode,
     checkHealth,
   }
 }

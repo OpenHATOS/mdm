@@ -434,3 +434,22 @@ export interface InsuranceQuestionResult {
   total_devices: number
   failing_hostnames: string[]
 }
+
+export interface CreateEnrollmentCodeRequest {
+  max_uses?: number
+  expires_in_hours?: number
+  default_pack_id?: string | null
+  api_url?: string | null
+}
+
+export interface EnrollmentCodeView {
+  code_id: string
+  max_uses: number
+  used_count: number
+  default_pack_id?: string | null
+  created_by: string
+  created_at: string
+  expires_at: string
+  revoked_at?: string | null
+  compact_code?: string | null
+}
