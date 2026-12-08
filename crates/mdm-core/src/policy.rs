@@ -486,6 +486,7 @@ mod tests {
                 flatpak: None,
                 require_disk_encryption: false,
                 checks: Vec::new(),
+                host_isolation: None,
             },
         }
     }

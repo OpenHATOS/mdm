@@ -260,6 +260,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            host_isolation: None,
         };
 
         let exec = MockExecutor {
@@ -309,6 +310,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            host_isolation: None,
         };
 
         let exec = MockExecutor::default();

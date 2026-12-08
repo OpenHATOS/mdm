@@ -318,6 +318,32 @@
           </tbody>
         </table>
       </div>
+
+      <div v-if="Object.keys(device.status.facts || {}).length > 0" class="card">
+        <div class="title-row">
+          <h2>Hardware &amp; Runtime Facts</h2>
+          <span
+            v-if="device.status.facts['systemd.failed_units']"
+            class="badge badge-warn"
+          >
+            Failed Units: {{ device.status.facts['systemd.failed_units'] }}
+          </span>
+        </div>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Fact</th>
+              <th>Value</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(val, key) in device.status.facts" :key="key">
+              <td><code>{{ key }}</code></td>
+              <td>{{ val }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 </template>

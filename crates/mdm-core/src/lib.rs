@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod checks;
+pub mod firewall;
 pub mod firmware;
 pub mod flatpak;
 pub mod mtls;
@@ -12,6 +13,7 @@ pub mod storage;
 
 pub use auth::*;
 pub use checks::*;
+pub use firewall::*;
 pub use firmware::*;
 pub use flatpak::*;
 pub use mtls::*;
@@ -311,6 +313,9 @@ pub struct DeviceSpec {
     /// Resolved security check assignments for this device (`RFC-0002`).
     #[serde(default)]
     pub checks: Vec<ResolvedCheck>,
+    /// Emergency host isolation state triggered by an admin (`#24`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_isolation: Option<FirewallIsolationState>,
 }
 
 /// Observed state reported by a device agent.
@@ -572,6 +577,7 @@ mod tests {
                 flatpak: None,
                 require_disk_encryption: false,
                 checks: Vec::new(),
+                host_isolation: None,
             },
             status: DeviceStatus {
                 os_version: "Fedora Linux 45 (Workstation Edition)".to_owned(),

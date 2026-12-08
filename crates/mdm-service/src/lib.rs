@@ -4,19 +4,29 @@
 //! state and read-only Fedora `dnf5`/`rpm` package inventory, and optionally syncs with
 //! a remote `mdm-api` server when configured.
 
+pub mod accounts_provider;
 pub mod auth;
+pub mod browser_provider;
 pub mod checks;
+pub mod desktop_provider;
+pub mod dns_trust_provider;
+pub mod facts;
 pub mod fedora_packages;
+pub mod firewall_provider;
 pub mod firmware;
 pub mod flatpak;
 pub mod guardrails;
 pub mod identity;
+pub mod network_provider;
 pub mod package_remediation;
+pub mod posture_provider;
 pub mod providers;
 pub mod reconciler;
 pub mod repo_audit;
 pub mod secrets;
 pub mod storage;
+pub mod storage_provider;
+pub mod usb_provider;
 
 use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
 use axum::{
@@ -141,6 +151,7 @@ pub struct ServiceState {
     reconciler: Arc<ReconciliationEngine>,
     check_engine: Arc<checks::CheckEngine>,
     provider_cache: Arc<std::sync::RwLock<providers::ProviderInventoryCache>>,
+    disk_posture_cache: Arc<std::sync::RwLock<Option<mdm_core::DiskEncryptionPosture>>>,
     authorizer: Arc<dyn LocalAuthorizer>,
 }
 
@@ -233,6 +244,7 @@ impl ServiceState {
         let provider_cache = Arc::new(std::sync::RwLock::new(
             providers::ProviderInventoryCache::default(),
         ));
+        let disk_posture_cache = Arc::new(std::sync::RwLock::new(None));
         let mut check_engine = checks::CheckEngine::default();
         check_engine.register(Arc::new(providers::PackagesCheckProvider::new(Arc::clone(
             &provider_cache,
@@ -243,6 +255,17 @@ impl ServiceState {
         check_engine.register(Arc::new(providers::FirmwareCheckProvider::new(Arc::clone(
             &provider_cache,
         ))));
+        check_engine.register(Arc::new(
+            storage_provider::DiskEncryptionCheckProvider::new(Arc::clone(&disk_posture_cache)),
+        ));
+        check_engine.register(Arc::new(posture_provider::PostureCheckProvider));
+        check_engine.register(Arc::new(firewall_provider::FirewallCheckProvider));
+        check_engine.register(Arc::new(usb_provider::UsbCheckProvider));
+        check_engine.register(Arc::new(desktop_provider::DesktopCheckProvider));
+        check_engine.register(Arc::new(network_provider::NetworkCheckProvider));
+        check_engine.register(Arc::new(dns_trust_provider::DnsTrustCheckProvider));
+        check_engine.register(Arc::new(browser_provider::BrowserCheckProvider));
+        check_engine.register(Arc::new(accounts_provider::AccountsCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
@@ -268,6 +291,7 @@ impl ServiceState {
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
             check_engine: Arc::new(check_engine),
             provider_cache,
+            disk_posture_cache,
             authorizer: Arc::new(PolkitAuthorizer {
                 require_peer_cred: config.socket_path.is_some(),
             }),
@@ -402,15 +426,19 @@ impl ServiceState {
         if !self.collect_packages {
             return;
         }
-        let require_disk_encryption = {
+        let (require_disk_encryption, fact_categories) = {
             let guard = self.inner.read().await;
-            guard.device.spec.require_disk_encryption
+            let req_enc = guard.device.spec.require_disk_encryption
                 || guard
                     .device
                     .spec
                     .policies
                     .get("security.disk_encryption.required")
-                    .is_some_and(|v| v == "true")
+                    .is_some_and(|v| v == "true");
+            (
+                req_enc,
+                facts::parse_fact_categories(&guard.device.spec.policies),
+            )
         };
         let collected = tokio::task::spawn_blocking(move || {
             let inv = fedora_packages::collect_fedora_inventory();
@@ -424,6 +452,7 @@ impl ServiceState {
                 &storage::SystemStorageExecutor,
                 require_disk_encryption,
             );
+            let runtime_facts = facts::collect_local_facts(fact_categories.as_ref());
             (
                 inv,
                 reboot,
@@ -431,6 +460,7 @@ impl ServiceState {
                 flatpak_inv,
                 firmware_inv,
                 disk_posture,
+                runtime_facts,
             )
         })
         .await;
@@ -442,15 +472,20 @@ impl ServiceState {
                 flatpak_inv,
                 firmware_inv,
                 disk_posture,
+                runtime_facts,
             )) => {
                 let mut guard = self.inner.write().await;
                 guard.device.status.package_summary = inventory.summary.clone();
                 guard.device.status.last_seen = inventory.collected_at;
                 guard.device.status.reboot_required = reboot_required;
+                guard.device.status.facts = runtime_facts;
                 guard.device.status.repo_audit = Some(repo_audit_report.clone());
                 guard.device.status.flatpak_summary = Some(flatpak_inv.summary.clone());
                 guard.device.status.firmware_summary = Some(firmware_inv.summary.clone());
-                guard.device.status.disk_encryption = Some(disk_posture);
+                guard.device.status.disk_encryption = Some(disk_posture.clone());
+                if let Ok(mut dc) = self.disk_posture_cache.write() {
+                    *dc = Some(disk_posture);
+                }
                 guard.packages = Some(inventory.clone());
                 guard.flatpak = Some(flatpak_inv.clone());
                 guard.firmware = Some(firmware_inv.clone());
@@ -462,7 +497,7 @@ impl ServiceState {
                     cache.firmware = Some(firmware_inv);
                 }
             }
-            Ok((Err(err), _, _, _, _, _)) => {
+            Ok((Err(err), _, _, _, _, _, _)) => {
                 tracing::warn!(%err, "package inventory collection failed");
             }
             Err(err) => {
@@ -1420,6 +1455,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            host_isolation: None,
         };
         let valid_bundle = sign_test_bundle(&signing_key, device_id, 2, valid_spec.clone());
 
@@ -1438,6 +1474,7 @@ mod tests {
                 flatpak: None,
                 require_disk_encryption: false,
                 checks: Vec::new(),
+                host_isolation: None,
             },
         );
 
@@ -1536,6 +1573,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            host_isolation: None,
         };
         let bundle = signing_key
             .sign(&mdm_core::PolicyBundlePayload {
