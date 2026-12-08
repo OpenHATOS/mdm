@@ -4,10 +4,15 @@
 //! serving device fleet and package/security advisory data to the static Nuxt Web UI
 //! and processing sync requests from `mdm-serviced`.
 
+pub mod admin_auth;
+
+pub use admin_auth::{OidcConfig, RouteZone, ensure_bootstrap_token, route_classification};
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -114,6 +119,7 @@ struct MemoryStore {
     certificates: HashMap<String, StoredDeviceCert>,
     recovery_key_escrows: HashMap<String, StoredRecoveryEscrow>,
     recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
+    admin_auth: admin_auth::AdminAuthMemory,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +136,7 @@ pub struct AppState {
     signing_keys: Arc<RwLock<Vec<Arc<PolicySigningKey>>>>,
     device_ca: Arc<DeviceCa>,
     escrow_master_key: [u8; 32],
+    oidc: Option<OidcConfig>,
 }
 
 impl Default for AppState {
@@ -171,6 +178,16 @@ impl AppState {
             signing_keys: Arc::new(RwLock::new(vec![signing_key])),
             device_ca,
             escrow_master_key: load_escrow_master_key(),
+            oidc: OidcConfig::from_env(),
+        }
+    }
+
+    /// Creates an in-memory [`AppState`] with an explicit [`OidcConfig`] for integration tests.
+    #[must_use]
+    pub fn in_memory_with_oidc(oidc: OidcConfig) -> Self {
+        Self {
+            oidc: Some(oidc),
+            ..Self::default()
         }
     }
 
@@ -203,6 +220,7 @@ impl AppState {
             signing_keys: Arc::new(RwLock::new(vec![active_key])),
             device_ca: ca,
             escrow_master_key: load_escrow_master_key(),
+            oidc: OidcConfig::from_env(),
         })
     }
 
@@ -391,15 +409,52 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             header::HeaderName::from_static("x-enrollment-token"),
+            header::HeaderName::from_static("x-csrf-token"),
         ]);
 
-    Router::new()
+    let device_router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/api/v1/ca.pem", get(get_ca_pem))
         .route("/api/v1/policy-keys", get(get_policy_keys))
         .route("/api/v1/enroll/csr", post(enroll_csr))
         .route("/api/v1/enroll/renew", post(renew_cert))
+        .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
+        .route("/api/v1/sync", post(sync_device));
+
+    let auth_router = Router::new()
+        .route(
+            "/api/v1/auth/bootstrap",
+            post(admin_auth::complete_bootstrap),
+        )
+        .route(
+            "/api/v1/auth/passkey/login/start",
+            post(admin_auth::passkey_login_start),
+        )
+        .route(
+            "/api/v1/auth/passkey/login/finish",
+            post(admin_auth::passkey_login_finish),
+        )
+        .route("/api/v1/auth/oidc/login", get(admin_auth::oidc_login_start))
+        .route("/api/v1/auth/oidc/callback", get(admin_auth::oidc_callback));
+
+    let admin_router = Router::new()
+        .route("/api/v1/auth/me", get(admin_auth::get_me))
+        .route("/api/v1/auth/logout", post(admin_auth::logout))
+        .route(
+            "/api/v1/auth/passkey/register/start",
+            post(admin_auth::passkey_register_start),
+        )
+        .route(
+            "/api/v1/auth/passkey/register/finish",
+            post(admin_auth::passkey_register_finish),
+        )
+        .route("/api/v1/admin/users", get(admin_auth::list_admin_users))
+        .route(
+            "/api/v1/admin/users/{id}/role",
+            post(admin_auth::update_admin_role),
+        )
+        .route("/api/v1/admin/audit", get(admin_auth::list_admin_audit))
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", get(get_device))
         .route("/api/v1/devices/{id}/packages", get(get_device_packages))
@@ -421,10 +476,17 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             "/api/v1/devices/{id}/unenroll-token",
             post(issue_unenroll_token),
         )
-        .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
         .route("/api/v1/devices/{id}/revoke", post(revoke_device))
         .route("/api/v1/devices/{id}/tamper-events", get(get_tamper_events))
-        .route("/api/v1/sync", post(sync_device))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin_auth::require_admin_session,
+        ));
+
+    Router::new()
+        .merge(device_router)
+        .merge(auth_router)
+        .merge(admin_router)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
@@ -464,6 +526,7 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
         AppState::in_memory_with_keys(config.enrollment_token.clone(), signing_key, device_ca)
     };
 
+    let _ = ensure_bootstrap_token(&state).await?;
     let app = build_router(state, &config.cors_origins);
     tracing::info!(bind_addr = %config.bind_addr, "starting mdm-api");
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
@@ -1988,7 +2051,9 @@ mod tests {
 
     #[tokio::test]
     async fn sync_stores_packages_and_highlights_security_patches() {
-        let app = build_router(AppState::default(), &[]);
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
 
         let inv = PackageInventory::from_parts(
@@ -2044,6 +2109,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/v1/devices/{device_id}"))
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .expect("build request"),
             )
@@ -2064,6 +2130,7 @@ mod tests {
                     .uri(format!(
                         "/api/v1/devices/{device_id}/packages?security_only=true"
                     ))
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .expect("build request"),
             )
@@ -2338,8 +2405,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end single-use unenroll token and tamper-audit flow"
+    )]
     async fn time_bound_unenroll_token_is_single_use_and_audits_tamper_attempts() {
-        let app = build_router(AppState::default(), &[]);
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
         register_test_device(&app, device_id, "fedora45-ws-unenroll").await;
 
@@ -2350,6 +2423,8 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/v1/devices/{device_id}/unenroll-token"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
                     .body(Body::empty())
                     .expect("build issue"),
             )
@@ -2428,6 +2503,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/v1/devices/{device_id}/tamper-events"))
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .expect("build tamper events"),
             )
@@ -2464,7 +2540,9 @@ mod tests {
 
     #[tokio::test]
     async fn csr_enrollment_rotation_and_revocation_flow() {
-        let app = build_router(AppState::in_memory(Some("bootstrap-tok".to_owned())), &[]);
+        let state = AppState::in_memory(Some("bootstrap-tok".to_owned()));
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
         let identity = mdm_core::DeviceIdentityKey::generate(true).expect("generate key");
 
@@ -2543,6 +2621,8 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/api/v1/devices/{device_id}/revoke"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
                     .body(Body::empty())
                     .expect("build revoke"),
             )
@@ -2639,11 +2719,14 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_device_id_returns_rfc9457_problem_details() {
-        let app = build_router(AppState::default(), &[]);
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
         let resp = app
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/devices/not-a-uuid")
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .expect("build request"),
             )
@@ -2661,6 +2744,7 @@ mod tests {
     async fn recovery_key_escrow_encrypts_and_audits_reveals() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
         register_test_device(&app, device_id, "luks-host").await;
 
@@ -2678,6 +2762,8 @@ mod tests {
                     .method("POST")
                     .uri(format!("/api/v1/devices/{device_id}/recovery-keys"))
                     .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
                     .body(Body::from(
                         serde_json::to_vec(&escrow_req).expect("serialize escrow"),
                     ))
@@ -2715,6 +2801,8 @@ mod tests {
                         escrow_resp.escrow_id
                     ))
                     .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
                     .body(Body::from(
                         serde_json::to_vec(&reveal_req).expect("serialize reveal"),
                     ))
@@ -2734,6 +2822,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/v1/devices/{device_id}/recovery-keys/audit"))
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .expect("build audit request"),
             )
@@ -2748,5 +2837,358 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].actor, "secops@example.com");
         assert_eq!(events[0].reason, "INC-4521 laptop unlock");
+    }
+
+    async fn create_test_admin_session(
+        state: &AppState,
+        role: mdm_core::AdminRole,
+    ) -> (String, String) {
+        let raw_token = generate_random_token().expect("token");
+        let csrf = generate_random_token().expect("csrf");
+        let uid = uuid::Uuid::new_v4();
+        if let DeviceStore::Memory(mem) = &state.store {
+            let mut guard = mem.write().await;
+            let user = mdm_core::AdminUser {
+                id: uid,
+                email: format!("{uid}@test.local"),
+                display_name: "Test Admin".to_owned(),
+                role,
+                created_at: Utc::now(),
+            };
+            guard.admin_auth.users.insert(uid, user);
+            guard.admin_auth.sessions.insert(
+                hash_token_hex(&raw_token),
+                admin_auth::StoredSession {
+                    user_id: uid,
+                    csrf_token: csrf.clone(),
+                    expires_at: Utc::now() + ChronoDuration::minutes(30),
+                },
+            );
+        }
+        (
+            format!("{}={raw_token}", admin_auth::SESSION_COOKIE_NAME),
+            csrf,
+        )
+    }
+
+    #[tokio::test]
+    async fn admin_endpoints_require_session_and_enforce_viewer_rbac() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "rbac-host").await;
+
+        // Every admin route in route_classification rejects unauthenticated callers with 401.
+        for (path, zone) in route_classification() {
+            if *zone != RouteZone::Admin {
+                continue;
+            }
+            let uri = path
+                .replace("{id}", &device_id.to_string())
+                .replace("{escrow_id}", "missing");
+            let method = if path.ends_with("/logout")
+                || path.contains("/role")
+                || path.ends_with("/recovery-keys")
+                || path.ends_with("/reveal")
+                || path.ends_with("/unenroll-token")
+                || path.ends_with("/revoke")
+                || path.contains("/register/")
+            {
+                "POST"
+            } else {
+                "GET"
+            };
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("call");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "route {uri}");
+        }
+
+        // Viewer can GET /api/v1/devices but receives 403 on state-changing POST.
+        let (viewer_cookie, viewer_csrf) =
+            create_test_admin_session(&state, mdm_core::AdminRole::Viewer).await;
+        let get_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/devices")
+                    .header(header::COOKIE, &viewer_cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(get_ok.status(), StatusCode::OK);
+
+        let post_forbidden = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/revoke"))
+                    .header(header::COOKIE, &viewer_cookie)
+                    .header("x-csrf-token", &viewer_csrf)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(post_forbidden.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn first_admin_bootstrap_is_single_use_and_creates_owner() {
+        let state = AppState::default();
+        let token = ensure_bootstrap_token(&state)
+            .await
+            .expect("bootstrap")
+            .expect("token");
+        let app = build_router(state.clone(), &[]);
+
+        let pubkey_b64 = PolicySigningKey::generate("owner-passkey")
+            .expect("key")
+            .public_key()
+            .public_key_b64;
+        let req = mdm_core::BootstrapCompleteRequest {
+            token: token.clone(),
+            email: "owner@example.com".to_owned(),
+            display_name: "Owner".to_owned(),
+            credential_id: "cred-owner-1".to_owned(),
+            public_key_b64: pubkey_b64,
+            label: Some("YubiKey".to_owned()),
+        };
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/bootstrap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&req).expect("ser")))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert!(first.headers().contains_key(header::SET_COOKIE));
+
+        // Reuse must fail with 401.
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/bootstrap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&req).expect("ser")))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            ensure_bootstrap_token(&state)
+                .await
+                .expect("check")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_login_against_mock_provider_creates_session() {
+        let mock_app = Router::new()
+            .route(
+                "/token",
+                post(|| async { Json(serde_json::json!({ "access_token": "tok-123" })) }),
+            )
+            .route(
+                "/userinfo",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "email": "sso-admin@example.com",
+                        "name": "SSO Admin"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let state = AppState::in_memory_with_oidc(OidcConfig {
+            client_id: "mdm".to_owned(),
+            client_secret: "secret".to_owned(),
+            auth_url: format!("http://{addr}/auth"),
+            token_url: format!("http://{addr}/token"),
+            userinfo_url: format!("http://{addr}/userinfo"),
+            redirect_uri: "https://mdm.example.com/api/v1/auth/oidc/callback".to_owned(),
+        });
+        let app = build_router(state, &[]);
+
+        let start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/oidc/login")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(start.status(), StatusCode::OK);
+        let start_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(start.into_body(), 16 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        let state_nonce = start_val["state"].as_str().expect("state");
+
+        let cb = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/auth/oidc/callback?code=abc&state={state_nonce}"
+                    ))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(cb.status(), StatusCode::OK);
+        assert!(cb.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests bootstrap, invalid signature rejection, and valid Ed25519 passkey login"
+    )]
+    async fn passkey_login_verifies_ed25519_signature_and_rejects_bad_signature() {
+        let state = AppState::default();
+        let token = ensure_bootstrap_token(&state)
+            .await
+            .expect("bootstrap")
+            .expect("token");
+        let app = build_router(state, &[]);
+        let key = mdm_core::DeviceIdentityKey::generate(false).expect("key");
+
+        let boot_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/bootstrap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::BootstrapCompleteRequest {
+                            token,
+                            email: "passkey-owner@example.com".to_owned(),
+                            display_name: "Passkey Owner".to_owned(),
+                            credential_id: "cred-passkey-1".to_owned(),
+                            public_key_b64: key.public_key_b64(),
+                            label: Some("Laptop".to_owned()),
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(boot_resp.status(), StatusCode::CREATED);
+
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/login/start")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(start_resp.status(), StatusCode::OK);
+        let challenge: mdm_core::PasskeyChallengeResponse = serde_json::from_slice(
+            &axum::body::to_bytes(start_resp.into_body(), 16 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("challenge");
+
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/login/finish")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::PasskeyAssertionRequest {
+                            challenge_id: challenge.challenge_id.clone(),
+                            credential_id: "cred-passkey-1".to_owned(),
+                            signature_b64: mdm_core::generate_random_b64(64),
+                            sign_count: 1,
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Challenges are single-use on failure/consumption; request a fresh challenge for valid login.
+        let retry_start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/login/start")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(retry_start_resp.status(), StatusCode::OK);
+        let retry_challenge: mdm_core::PasskeyChallengeResponse = serde_json::from_slice(
+            &axum::body::to_bytes(retry_start_resp.into_body(), 16 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("retry challenge");
+
+        let signature_b64 = key.sign_b64(retry_challenge.challenge_b64.as_bytes());
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/login/finish")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::PasskeyAssertionRequest {
+                            challenge_id: retry_challenge.challenge_id,
+                            credential_id: "cred-passkey-1".to_owned(),
+                            signature_b64,
+                            sign_count: 1,
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert!(ok_resp.headers().contains_key(header::SET_COOKIE));
     }
 }
