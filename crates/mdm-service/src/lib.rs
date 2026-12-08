@@ -4,6 +4,7 @@
 //! state and read-only Fedora `dnf5`/`rpm` package inventory, and optionally syncs with
 //! a remote `mdm-api` server when configured.
 
+pub mod accounts_provider;
 pub mod auth;
 pub mod browser_provider;
 pub mod checks;
@@ -264,6 +265,7 @@ impl ServiceState {
         check_engine.register(Arc::new(network_provider::NetworkCheckProvider));
         check_engine.register(Arc::new(dns_trust_provider::DnsTrustCheckProvider));
         check_engine.register(Arc::new(browser_provider::BrowserCheckProvider));
+        check_engine.register(Arc::new(accounts_provider::AccountsCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
