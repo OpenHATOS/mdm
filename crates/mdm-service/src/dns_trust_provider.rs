@@ -79,7 +79,13 @@ impl CheckProvider for DnsTrustCheckProvider {
                     };
                     let dropin = ctx.resolve_path("/etc/systemd/resolved.conf.d/50-mdm.conf");
                     let content = std::fs::read_to_string(&dropin).unwrap_or_default();
-                    let ok = content.contains(&format!("DNSOverTLS={want}"));
+                    let magicdns_dropin =
+                        ctx.resolve_path("/etc/systemd/resolved.conf.d/60-mdm-magicdns.conf");
+                    let magicdns_content =
+                        std::fs::read_to_string(&magicdns_dropin).unwrap_or_default();
+                    let magicdns_split_ok =
+                        magicdns_content.is_empty() || magicdns_content.contains("Domains=~");
+                    let ok = content.contains(&format!("DNSOverTLS={want}")) && magicdns_split_ok;
                     Ok(CheckResult {
                         check_id: check_id.clone(),
                         status: if ok {
@@ -275,6 +281,21 @@ mod tests {
                 .evaluate(&dns_id, &BTreeMap::new(), &ctx)
                 .await
                 .expect("eval")
+                .status,
+            CheckStatus::Pass
+        );
+
+        // Cooperates with MagicDNS split-DNS on wg-mdm0 (does not report as drift).
+        std::fs::write(
+            dir.join("etc/systemd/resolved.conf.d/60-mdm-magicdns.conf"),
+            "[Resolve]\nDNS=127.0.0.54\nDomains=~mesh.internal\n",
+        )
+        .expect("write magicdns dropin");
+        assert_eq!(
+            provider
+                .evaluate(&dns_id, &BTreeMap::new(), &ctx)
+                .await
+                .expect("eval with magicdns")
                 .status,
             CheckStatus::Pass
         );
