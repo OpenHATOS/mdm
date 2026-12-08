@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod checks;
 pub mod desktop_provider;
+pub mod dns_trust_provider;
 pub mod facts;
 pub mod fedora_packages;
 pub mod firewall_provider;
@@ -260,6 +261,7 @@ impl ServiceState {
         check_engine.register(Arc::new(usb_provider::UsbCheckProvider));
         check_engine.register(Arc::new(desktop_provider::DesktopCheckProvider));
         check_engine.register(Arc::new(network_provider::NetworkCheckProvider));
+        check_engine.register(Arc::new(dns_trust_provider::DnsTrustCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
