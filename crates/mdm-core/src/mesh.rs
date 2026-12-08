@@ -1,4 +1,7 @@
-use crate::{CheckId, CheckStatus, DeviceId, DeviceState, DeviceStatus};
+use crate::{
+    CheckId, CheckStatus, DeviceId, DeviceState, DeviceStatus, PolicyBundleError, PolicyKeyRing,
+    PolicySigningKey,
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -243,6 +246,114 @@ pub struct DnsRecord {
 pub trait MeshProvider: Send + Sync {
     /// Provider name (e.g., `native-wireguard`, `headscale`).
     fn provider_name(&self) -> &'static str;
+}
+
+/// Request from a device agent to register its `WireGuard` public key and endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshRegisterRequest {
+    /// Device identifier.
+    pub device_id: DeviceId,
+    /// Base64-encoded 32-byte `WireGuard` public key.
+    pub wireguard_pubkey: String,
+    /// Optional advertised `host:port` endpoints.
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    /// Optional advertised subnets.
+    #[serde(default)]
+    pub advertised_subnets: Vec<String>,
+    /// Desired `MagicDNS` short label (defaults to sanitized hostname).
+    #[serde(default)]
+    pub magic_dns_label: Option<String>,
+}
+
+/// Compiled packet-filter rule delivered in a Network Map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledPacketRule {
+    /// Grant ID that authorized this rule.
+    pub grant_id: String,
+    /// Allowed destination IPv4 address/CIDR.
+    pub destination: String,
+    /// Allowed `proto:port` rules.
+    pub ports: Vec<String>,
+}
+
+/// Canonical per-device Network Map payload compiled by `mdm-api`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkMapPayload {
+    /// Self node configuration.
+    pub self_node: MeshNodeConfig,
+    /// Authorized peer nodes reachable under active posture-gated grants.
+    pub peers: Vec<MeshNodeConfig>,
+    /// `MagicDNS` records for authorized nodes/resources.
+    pub dns_records: Vec<DnsRecord>,
+    /// Compiled packet filter rules.
+    pub packet_rules: Vec<CompiledPacketRule>,
+    /// Timestamp when the map was compiled.
+    pub compiled_at: DateTime<Utc>,
+}
+
+/// Ed25519-signed Network Map envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedNetworkMap {
+    /// Compiled Network Map payload.
+    pub payload: NetworkMapPayload,
+    /// Signing key ID.
+    pub key_id: String,
+    /// Base64-encoded Ed25519 signature over canonical JSON.
+    pub signature_b64: String,
+}
+
+/// Deterministically allocates a CGNAT IPv4 (`100.64.x.y`) and ULA IPv6 (`fd7a::...`) from an index.
+#[must_use]
+pub fn allocate_overlay_ips(slot_index: u32) -> (Ipv4Addr, Ipv6Addr) {
+    let offset = slot_index.saturating_add(1);
+    let b = u8::try_from(64 + ((offset >> 16) & 0x3f)).unwrap_or(64);
+    let c = u8::try_from((offset >> 8) & 0xff).unwrap_or(0);
+    let d = u8::try_from((offset & 0xff).max(1)).unwrap_or(1);
+    let v4 = Ipv4Addr::new(100, b, c, d);
+    let v6 = Ipv6Addr::new(
+        0xfd7a,
+        0,
+        0,
+        0,
+        0,
+        0,
+        u16::try_from((offset >> 16) & 0xffff).unwrap_or(0),
+        u16::try_from(offset & 0xffff).unwrap_or(1),
+    );
+    (v4, v6)
+}
+
+/// Signs a [`NetworkMapPayload`] with [`PolicySigningKey`].
+///
+/// # Errors
+///
+/// Returns [`PolicyBundleError::SigningFailed`] if serialization fails.
+pub fn sign_network_map(
+    signing_key: &PolicySigningKey,
+    payload: NetworkMapPayload,
+) -> Result<SignedNetworkMap, PolicyBundleError> {
+    let bytes = serde_json::to_vec(&payload).map_err(|_| PolicyBundleError::SigningFailed)?;
+    let signature_b64 = signing_key.sign_raw(&bytes);
+    Ok(SignedNetworkMap {
+        payload,
+        key_id: signing_key.key_id().to_owned(),
+        signature_b64,
+    })
+}
+
+/// Verifies a [`SignedNetworkMap`] using [`PolicyKeyRing`].
+///
+/// # Errors
+///
+/// Returns [`PolicyBundleError`] if signature verification fails.
+pub fn verify_network_map(
+    keyring: &PolicyKeyRing,
+    map: &SignedNetworkMap,
+) -> Result<(), PolicyBundleError> {
+    let bytes = serde_json::to_vec(&map.payload)
+        .map_err(|err| PolicyBundleError::InvalidPayload(err.to_string()))?;
+    keyring.verify_raw(&map.key_id, &bytes, &map.signature_b64)
 }
 
 fn validate_dns_label(label: &str) -> Result<(), MeshValidationError> {

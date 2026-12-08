@@ -13,6 +13,7 @@ mod enrollment;
 mod exceptions;
 mod fleet;
 mod isolation;
+pub mod mesh;
 mod packs;
 mod reports;
 
@@ -138,6 +139,7 @@ struct MemoryStore {
     exceptions: exceptions::MemoryExceptionsState,
     alerts: alerts::MemoryAlertsState,
     enrollment: enrollment::MemoryEnrollmentState,
+    mesh: mesh::MemoryMeshState,
 }
 
 #[derive(Debug, Clone)]
@@ -451,6 +453,8 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/policy-keys", get(get_policy_keys))
         .route("/api/v1/enroll/csr", post(enroll_csr))
         .route("/api/v1/enroll/code", post(enrollment::enroll_with_code))
+        .route("/api/v1/mesh/register", post(mesh::register_mesh_node))
+        .route("/api/v1/mesh/map/{id}", get(mesh::get_network_map))
         .route("/api/v1/enroll/renew", post(renew_cert))
         .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
         .route(
@@ -623,6 +627,27 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/enrollment-codes/{code_id}",
             axum::routing::delete(enrollment::revoke_enrollment_code),
+        )
+        .route("/api/v1/mesh/nodes", get(mesh::list_mesh_nodes))
+        .route(
+            "/api/v1/mesh/nodes/{id}/approve-routes",
+            post(mesh::approve_mesh_subnets),
+        )
+        .route(
+            "/api/v1/mesh/resources",
+            get(mesh::list_resources).post(mesh::upsert_resource),
+        )
+        .route(
+            "/api/v1/mesh/resources/{id}",
+            axum::routing::delete(mesh::delete_resource),
+        )
+        .route(
+            "/api/v1/mesh/grants",
+            get(mesh::list_grants).post(mesh::upsert_grant),
+        )
+        .route(
+            "/api/v1/mesh/grants/{id}",
+            axum::routing::delete(mesh::delete_grant),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
