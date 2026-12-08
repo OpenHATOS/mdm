@@ -859,6 +859,91 @@ pub(crate) async fn list_admin_audit(
     Ok(Json(events))
 }
 
+/// Verifies a fresh passkey assertion for destructive admin actions (e.g., cryptographic wipe).
+pub(crate) async fn verify_fresh_passkey_assertion(
+    store: &DeviceStore,
+    expected_user: Uuid,
+    req: &PasskeyAssertionRequest,
+) -> Result<(), ApiError> {
+    let challenge = take_valid_challenge(store, &req.challenge_id, Some(expected_user)).await?;
+    match store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let Some(stored) = guard.admin_auth.passkeys.get_mut(&req.credential_id) else {
+                return Err(ApiError::Forbidden(
+                    "unknown passkey credential for re-authentication".to_owned(),
+                ));
+            };
+            if stored.user_id != expected_user {
+                return Err(ApiError::Forbidden(
+                    "passkey credential does not belong to current admin".to_owned(),
+                ));
+            }
+            if verify_ed25519_b64(
+                &stored.record.public_key_b64,
+                challenge.challenge_b64.as_bytes(),
+                &req.signature_b64,
+            )
+            .is_err()
+            {
+                return Err(ApiError::Forbidden(
+                    "invalid passkey re-authentication signature".to_owned(),
+                ));
+            }
+            if req.sign_count > 0 && req.sign_count <= stored.record.sign_count {
+                return Err(ApiError::Forbidden(
+                    "replayed passkey authenticator counter".to_owned(),
+                ));
+            }
+            stored.record.sign_count = req.sign_count;
+            Ok(())
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT user_id, public_key_b64, sign_count FROM admin_passkeys WHERE credential_id = $1",
+            )
+            .bind(&req.credential_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let Some(row) = row else {
+                return Err(ApiError::Forbidden(
+                    "unknown passkey credential for re-authentication".to_owned(),
+                ));
+            };
+            let uid: Uuid = row.try_get("user_id").map_err(|_| ApiError::Internal)?;
+            if uid != expected_user {
+                return Err(ApiError::Forbidden(
+                    "passkey credential does not belong to current admin".to_owned(),
+                ));
+            }
+            let pk: String = row
+                .try_get("public_key_b64")
+                .map_err(|_| ApiError::Internal)?;
+            let prev_count: i32 = row.try_get("sign_count").map_err(|_| ApiError::Internal)?;
+            if verify_ed25519_b64(&pk, challenge.challenge_b64.as_bytes(), &req.signature_b64)
+                .is_err()
+            {
+                return Err(ApiError::Forbidden(
+                    "invalid passkey re-authentication signature".to_owned(),
+                ));
+            }
+            if req.sign_count > 0 && i64::from(req.sign_count) <= i64::from(prev_count) {
+                return Err(ApiError::Forbidden(
+                    "replayed passkey authenticator counter".to_owned(),
+                ));
+            }
+            sqlx::query("UPDATE admin_passkeys SET sign_count = $2 WHERE credential_id = $1")
+                .bind(&req.credential_id)
+                .bind(i32::try_from(req.sign_count).unwrap_or(i32::MAX))
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            Ok(())
+        }
+    }
+}
+
 /// Axum middleware enforcing an authenticated admin session, RBAC role check, and CSRF header.
 pub(crate) async fn require_admin_session(
     State(state): State<AppState>,
@@ -1095,6 +1180,10 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ("/api/v1/enroll/csr", RouteZone::Device),
         ("/api/v1/enroll/renew", RouteZone::Device),
         ("/api/v1/devices/{id}/unenroll", RouteZone::Device),
+        (
+            "/api/v1/devices/{id}/commands/{cmd_id}/result",
+            RouteZone::Device,
+        ),
         ("/api/v1/sync", RouteZone::Device),
         ("/api/v1/auth/bootstrap", RouteZone::Auth),
         ("/api/v1/auth/passkey/login/start", RouteZone::Auth),
@@ -1122,5 +1211,6 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
             RouteZone::Admin,
         ),
         ("/api/v1/devices/{id}/recovery-keys/audit", RouteZone::Admin),
+        ("/api/v1/devices/{id}/commands", RouteZone::Admin),
     ]
 }

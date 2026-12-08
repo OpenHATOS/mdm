@@ -9,6 +9,7 @@ pub mod auth;
 pub mod backup_provider;
 pub mod browser_provider;
 pub mod checks;
+pub mod commands;
 pub mod crypto_provider;
 pub mod desktop_provider;
 pub mod dns_trust_provider;
@@ -1403,6 +1404,7 @@ mod tests {
             spec: DeviceSpec::default(),
             synced_at: Utc::now(),
             signed_bundle: None,
+            pending_commands: Vec::new(),
         }])
         .await;
 
@@ -1498,18 +1500,21 @@ mod tests {
                 spec: valid_spec.clone(),
                 synced_at: Utc::now(),
                 signed_bundle: Some(valid_bundle),
+                pending_commands: Vec::new(),
             },
             SyncResponse {
                 enrollment: EnrollmentState::Enrolled,
                 spec: DeviceSpec::default(),
                 synced_at: Utc::now(),
                 signed_bundle: Some(tampered_bundle),
+                pending_commands: Vec::new(),
             },
             SyncResponse {
                 enrollment: EnrollmentState::Enrolled,
                 spec: DeviceSpec::default(),
                 synced_at: Utc::now(),
                 signed_bundle: Some(replayed_bundle),
+                pending_commands: Vec::new(),
             },
         ])
         .await;
@@ -1605,6 +1610,7 @@ mod tests {
             spec: drifted_spec,
             synced_at: Utc::now(),
             signed_bundle: Some(bundle),
+            pending_commands: Vec::new(),
         }])
         .await;
 
@@ -1903,6 +1909,7 @@ mod tests {
                             spec: DeviceSpec::default(),
                             synced_at: Utc::now(),
                             signed_bundle: Some(bundle),
+                            pending_commands: Vec::new(),
                         })
                     },
                 ),

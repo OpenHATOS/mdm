@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod builtin_packs;
 pub mod checks;
+pub mod commands;
 pub mod firewall;
 pub mod firmware;
 pub mod flatpak;
@@ -15,6 +16,7 @@ pub mod storage;
 pub use auth::*;
 pub use builtin_packs::*;
 pub use checks::*;
+pub use commands::*;
 pub use firewall::*;
 pub use firmware::*;
 pub use flatpak::*;
@@ -425,6 +427,9 @@ pub struct SyncResponse {
     /// Ed25519-signed policy bundle envelope for offline verification and replay protection.
     #[serde(default)]
     pub signed_bundle: Option<SignedPolicyBundle>,
+    /// Signed remote commands queued for execution by the device agent.
+    #[serde(default)]
+    pub pending_commands: Vec<SignedRemoteCommand>,
 }
 
 /// Classification of agent tamper or unauthorized unenrollment attempts.

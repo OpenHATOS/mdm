@@ -6,6 +6,7 @@
 
 pub mod admin_auth;
 mod checks_store;
+mod commands;
 mod isolation;
 mod packs;
 
@@ -126,6 +127,7 @@ struct MemoryStore {
     checks: checks_store::MemoryChecksState,
     packs: packs::MemoryPacksState,
     isolation: isolation::MemoryIsolationState,
+    commands: HashMap<DeviceId, Vec<mdm_core::SignedRemoteCommand>>,
 }
 
 #[derive(Debug, Clone)]
@@ -440,6 +442,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/enroll/csr", post(enroll_csr))
         .route("/api/v1/enroll/renew", post(renew_cert))
         .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
+        .route(
+            "/api/v1/devices/{id}/commands/{cmd_id}/result",
+            post(commands::report_command_result),
+        )
         .route("/api/v1/sync", post(sync_device));
 
     let auth_router = Router::new()
@@ -540,6 +546,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/devices/{id}/isolate/release",
             post(isolation::release_isolation),
+        )
+        .route(
+            "/api/v1/devices/{id}/commands",
+            post(commands::enqueue_device_command).get(commands::list_device_commands),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1211,12 +1221,14 @@ async fn sync_device(
     }
 
     let bundle = sign_device_bundle(&state, req.device_id, sequence, synced_at, &spec).await?;
+    let pending_commands = commands::load_pending_commands(&state.store, req.device_id).await?;
 
     Ok(Json(SyncResponse {
         enrollment,
         spec,
         synced_at,
         signed_bundle: Some(bundle),
+        pending_commands,
     }))
 }
 
@@ -2439,7 +2451,7 @@ mod tests {
         assert!(keyring.verify(&bundle, device_id, 0, Utc::now()).is_ok());
     }
 
-    fn build_test_sync_req(device_id: DeviceId, hostname: &str) -> SyncRequest {
+    pub(crate) fn build_test_sync_req(device_id: DeviceId, hostname: &str) -> SyncRequest {
         SyncRequest {
             device_id,
             hostname: hostname.to_owned(),
@@ -2469,7 +2481,7 @@ mod tests {
         }
     }
 
-    async fn register_test_device(app: &Router, device_id: DeviceId, hostname: &str) {
+    pub(crate) async fn register_test_device(app: &Router, device_id: DeviceId, hostname: &str) {
         let sync_req = build_test_sync_req(device_id, hostname);
         let resp = app
             .clone()
@@ -2923,7 +2935,7 @@ mod tests {
         assert_eq!(events[0].reason, "INC-4521 laptop unlock");
     }
 
-    async fn create_test_admin_session(
+    pub(crate) async fn create_test_admin_session(
         state: &AppState,
         role: mdm_core::AdminRole,
     ) -> (String, String) {
