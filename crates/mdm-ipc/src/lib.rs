@@ -2,12 +2,13 @@
 
 pub mod secrets;
 
+pub use mdm_core;
 pub use secrets::*;
 
 use chrono::{DateTime, Utc};
 use mdm_core::{
-    CheckDefinition, DeviceRecord, EnrollmentState, FirmwareInventory, FlatpakInventory,
-    PackageInventory,
+    CheckDefinition, CheckResult, DeviceRecord, DeviceState, EnrollmentState, FirmwareInventory,
+    FlatpakInventory, PackageInventory,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,19 @@ pub const DEFAULT_SERVICE_SOCKET: &str = "/run/mdm-serviced/ipc.sock";
 
 /// Default local endpoint where `mdm-service` listens for CLI and GUI requests.
 pub const DEFAULT_SERVICE_URL: &str = "unix:///run/mdm-serviced/ipc.sock";
+
+/// Offline-capable local check results, score, and catalog returned by `mdm-serviced`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalChecksResponse {
+    /// Computed device compliance state.
+    pub state: DeviceState,
+    /// Weighted compliance score (0–100).
+    pub score: u8,
+    /// Cached check results (most recent local evaluation).
+    pub results: Vec<CheckResult>,
+    /// Registered check definitions (for title, description, severity, and fix steps).
+    pub catalog: Vec<CheckDefinition>,
+}
 
 /// Status snapshot returned by the local `mdm-service`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +262,28 @@ impl LocalServiceClient {
     pub async fn checks_catalog(&self) -> Result<Vec<CheckDefinition>, IpcError> {
         let url = format!("{}/v1/checks/catalog", self.base_url);
         let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Reads locally cached check results, state, score, and catalog (works offline).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if communication or deserialization fails.
+    pub async fn checks_results(&self) -> Result<LocalChecksResponse, IpcError> {
+        let url = format!("{}/v1/checks", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Triggers immediate re-evaluation of all registered checks and returns updated results.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if communication, Polkit authorization, or evaluation fails.
+    pub async fn checks_run(&self) -> Result<LocalChecksResponse, IpcError> {
+        let url = format!("{}/v1/checks/run", self.base_url);
+        let resp = self.http.post(url).send().await?;
         parse_json_response(resp).await
     }
 }

@@ -52,6 +52,10 @@ pub enum PolkitAction {
     Sync,
     /// Unenroll the device using a server-issued, time-bound token (`org.openhatos.mdm.unenroll`).
     Unenroll,
+    /// Trigger an immediate local check re-evaluation (`org.openhatos.mdm.checks.run`).
+    ChecksRun,
+    /// Confirm check enforcement remediation (`org.openhatos.mdm.checks.confirm`).
+    ChecksConfirm,
 }
 
 impl PolkitAction {
@@ -62,6 +66,8 @@ impl PolkitAction {
             Self::Enroll => "org.openhatos.mdm.enroll",
             Self::Sync => "org.openhatos.mdm.sync",
             Self::Unenroll => "org.openhatos.mdm.unenroll",
+            Self::ChecksRun => "org.openhatos.mdm.checks.run",
+            Self::ChecksConfirm => "org.openhatos.mdm.checks.confirm",
         }
     }
 }
