@@ -8,6 +8,7 @@ pub mod accounts_provider;
 pub mod auth;
 pub mod browser_provider;
 pub mod checks;
+pub mod crypto_provider;
 pub mod desktop_provider;
 pub mod dns_trust_provider;
 pub mod facts;
@@ -268,6 +269,7 @@ impl ServiceState {
         check_engine.register(Arc::new(browser_provider::BrowserCheckProvider));
         check_engine.register(Arc::new(accounts_provider::AccountsCheckProvider));
         check_engine.register(Arc::new(updates_auto_provider::AutoUpdatesCheckProvider));
+        check_engine.register(Arc::new(crypto_provider::CryptoCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
