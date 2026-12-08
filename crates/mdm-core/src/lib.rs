@@ -1,5 +1,9 @@
 //! Shared domain models and declarative state types for `OpenHATOS` MDM.
 
+pub mod policy;
+
+pub use policy::*;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -296,6 +300,12 @@ pub struct DeviceStatus {
     /// Arbitrary key/value hardware or runtime facts.
     #[serde(default)]
     pub facts: BTreeMap<String, String>,
+    /// Per-policy reconciliation statuses reported by the device agent.
+    #[serde(default)]
+    pub policy_statuses: Vec<PolicyReconciliationStatus>,
+    /// Highest verified policy bundle sequence number applied on the device.
+    #[serde(default)]
+    pub applied_policy_sequence: Option<u64>,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -344,6 +354,9 @@ pub struct SyncResponse {
     pub spec: DeviceSpec,
     /// Server timestamp of the sync.
     pub synced_at: DateTime<Utc>,
+    /// Ed25519-signed policy bundle envelope for offline verification and replay protection.
+    #[serde(default)]
+    pub signed_bundle: Option<SignedPolicyBundle>,
 }
 
 /// RFC 9457 Problem Details payload for structured HTTP API errors.
@@ -430,6 +443,8 @@ mod tests {
                     highest_severity: Some(AdvisorySeverity::Important),
                 },
                 facts: BTreeMap::from([("arch".to_owned(), "x86_64".to_owned())]),
+                policy_statuses: Vec::new(),
+                applied_policy_sequence: Some(1),
             },
         };
 

@@ -307,6 +307,9 @@ for _ in $(seq 1 30); do
 done
 [[ "$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/readyz")" == "ready" ]]
 
+TRUSTED_POLICY_KEYS="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/policy-keys" | jq -r '[.keys[] | "\(.key_id):\(.public_key_b64)"] | join(",")')"
+[[ -n "$TRUSTED_POLICY_KEYS" ]]
+
 echo "==> [5/6] Provisioning Fedora 45 Client VM (mdm-serviced + mdm + vulnerable test pkg)"
 scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
     "$ROOT_DIR/target/release/mdm-serviced" \
@@ -314,11 +317,17 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
     "$ROOT_DIR/deploy/systemd/mdm-serviced.service" \
     fedora@127.0.0.1:/tmp/
 
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_CLIENT'
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" <<'REMOTE_CLIENT'
 set -euo pipefail
+TRUSTED_POLICY_KEYS="$1"
 sudo install -m 0755 /tmp/mdm-serviced /usr/local/bin/mdm-serviced
 sudo install -m 0755 /tmp/mdm /usr/local/bin/mdm
 sudo install -m 0644 /tmp/mdm-serviced.service /etc/systemd/system/mdm-serviced.service
+sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
+sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null <<EOF
+[Service]
+Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
+EOF
 
 # Isolate DNF repos to the deterministic synthetic repo hosted on Server VM
 sudo dnf5 config-manager setopt '*.enabled=0' 2>/dev/null || true

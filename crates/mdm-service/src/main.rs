@@ -1,5 +1,6 @@
 //! Entry point for `mdm-serviced`.
 
+use mdm_core::TrustedPolicyKey;
 use mdm_service::{ServiceConfig, serve};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = ServiceConfig {
         collect_packages: true,
         sync_interval_secs: 300,
+        reconcile_interval_secs: 60,
         ..ServiceConfig::default()
     };
 
@@ -47,6 +49,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Ok(secs) = std::env::var("MDM_SYNC_INTERVAL_SECS") {
         config.sync_interval_secs = secs.parse::<u64>()?;
+    }
+    if let Ok(secs) = std::env::var("MDM_RECONCILE_INTERVAL_SECS") {
+        config.reconcile_interval_secs = secs.parse::<u64>()?;
+    }
+    if let Ok(raw_keys) = std::env::var("MDM_POLICY_TRUSTED_KEYS")
+        && !raw_keys.trim().is_empty()
+    {
+        config.trusted_policy_keys = TrustedPolicyKey::parse_list(&raw_keys)?;
     }
     if let Ok(flag) = std::env::var("MDM_COLLECT_PACKAGES") {
         config.collect_packages = flag != "0" && !flag.eq_ignore_ascii_case("false");

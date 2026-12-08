@@ -14,7 +14,9 @@ use axum::{
 use chrono::Utc;
 use mdm_core::{
     DeviceId, DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FormFactor,
-    PackageInventory, Platform, ProblemDetails, SyncRequest, SyncResponse, validate_hostname,
+    POLICY_BUNDLE_SCHEMA_VERSION, PackageInventory, Platform, PolicyBundlePayload,
+    PolicySigningKey, ProblemDetails, ReconciliationState, SyncRequest, SyncResponse,
+    TrustedPolicyKey, validate_hostname,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -44,6 +46,8 @@ pub struct ApiConfig {
     pub cors_origins: Vec<String>,
     /// Optional shared enrollment token required on `POST /api/v1/sync`.
     pub enrollment_token: Option<String>,
+    /// Optional Ed25519 signing key used to sign policy bundles (ephemeral if omitted).
+    pub policy_signing_key: Option<Arc<PolicySigningKey>>,
 }
 
 impl Default for ApiConfig {
@@ -53,6 +57,7 @@ impl Default for ApiConfig {
             database_url: None,
             cors_origins: vec!["http://localhost:3000".to_owned()],
             enrollment_token: None,
+            policy_signing_key: None,
         }
     }
 }
@@ -61,6 +66,7 @@ impl Default for ApiConfig {
 struct StoredDevice {
     record: DeviceRecord,
     packages: Option<PackageInventory>,
+    policy_sequence: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +80,7 @@ enum DeviceStore {
 pub struct AppState {
     store: DeviceStore,
     enrollment_token: Option<String>,
+    signing_keys: Arc<RwLock<Vec<Arc<PolicySigningKey>>>>,
 }
 
 impl Default for AppState {
@@ -86,9 +93,19 @@ impl AppState {
     /// Creates an in-memory [`AppState`] suitable for unit tests and local dev without Postgres.
     #[must_use]
     pub fn in_memory(enrollment_token: Option<String>) -> Self {
+        Self::in_memory_with_signing_key(enrollment_token, generate_ephemeral_signing_key())
+    }
+
+    /// Creates an in-memory [`AppState`] with an explicit Ed25519 [`PolicySigningKey`].
+    #[must_use]
+    pub fn in_memory_with_signing_key(
+        enrollment_token: Option<String>,
+        signing_key: Arc<PolicySigningKey>,
+    ) -> Self {
         Self {
             store: DeviceStore::Memory(Arc::new(RwLock::new(HashMap::new()))),
             enrollment_token,
+            signing_keys: Arc::new(RwLock::new(vec![signing_key])),
         }
     }
 
@@ -100,6 +117,7 @@ impl AppState {
     pub async fn connect_postgres(
         database_url: &str,
         enrollment_token: Option<String>,
+        signing_key: Option<Arc<PolicySigningKey>>,
     ) -> Result<Self, sqlx::Error> {
         let pool = PgPoolOptions::new()
             .max_connections(10)
@@ -110,11 +128,44 @@ impl AppState {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
 
+        let active_key = signing_key.unwrap_or_else(generate_ephemeral_signing_key);
+
         Ok(Self {
             store: DeviceStore::Postgres(pool),
             enrollment_token,
+            signing_keys: Arc::new(RwLock::new(vec![active_key])),
         })
     }
+
+    /// Returns all active and historical public policy verification keys.
+    pub async fn policy_keys(&self) -> Vec<TrustedPolicyKey> {
+        let guard = self.signing_keys.read().await;
+        guard.iter().map(|k| k.public_key()).collect()
+    }
+
+    /// Rotates the active policy signing key while retaining prior public keys for verification.
+    pub async fn rotate_signing_key(&self, new_key: PolicySigningKey) {
+        let mut guard = self.signing_keys.write().await;
+        guard.push(Arc::new(new_key));
+    }
+}
+
+fn generate_ephemeral_signing_key() -> Arc<PolicySigningKey> {
+    tracing::warn!(
+        "MDM_POLICY_SIGNING_KEY not configured; generating ephemeral Ed25519 policy signing key"
+    );
+    #[expect(
+        clippy::expect_used,
+        reason = "system CSPRNG failure during key generation is unrecoverable"
+    )]
+    Arc::new(PolicySigningKey::generate("ephemeral-1").expect("generate ephemeral signing key"))
+}
+
+/// Response wrapper for `GET /api/v1/policy-keys`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PolicyKeysResponse {
+    /// Trusted public Ed25519 keys for verifying signed policy bundles.
+    pub keys: Vec<TrustedPolicyKey>,
 }
 
 /// Response wrapper for `GET /api/v1/devices`.
@@ -218,6 +269,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/api/v1/policy-keys", get(get_policy_keys))
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", get(get_device))
         .route("/api/v1/devices/{id}/packages", get(get_device_packages))
@@ -241,10 +293,19 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
 pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> {
     let state = if let Some(ref db_url) = config.database_url {
         tracing::info!("connecting to PostgreSQL database");
-        AppState::connect_postgres(db_url, config.enrollment_token.clone()).await?
+        AppState::connect_postgres(
+            db_url,
+            config.enrollment_token.clone(),
+            config.policy_signing_key.clone(),
+        )
+        .await?
     } else {
         tracing::warn!("DATABASE_URL not set; running with in-memory store");
-        AppState::in_memory(config.enrollment_token.clone())
+        let signing_key = config
+            .policy_signing_key
+            .clone()
+            .unwrap_or_else(generate_ephemeral_signing_key);
+        AppState::in_memory_with_signing_key(config.enrollment_token.clone(), signing_key)
     };
 
     let app = build_router(state, &config.cors_origins);
@@ -274,6 +335,12 @@ async fn readyz(State(state): State<AppState>) -> Result<&'static str, ApiError>
             Ok("ready")
         }
     }
+}
+
+async fn get_policy_keys(State(state): State<AppState>) -> Json<PolicyKeysResponse> {
+    Json(PolicyKeysResponse {
+        keys: state.policy_keys().await,
+    })
 }
 
 async fn list_devices(
@@ -448,24 +515,68 @@ async fn sync_device(
         .to_owned();
 
     let mut status = req.status;
+    let has_policy_drift = status.policy_statuses.iter().any(|p| {
+        matches!(
+            p.state,
+            ReconciliationState::Drifted | ReconciliationState::Failed
+        )
+    });
     if let Some(ref inv) = req.packages {
         status.package_summary = inv.summary.clone();
-        status.compliant = inv.summary.security_updates_count == 0;
+        status.compliant = inv.summary.security_updates_count == 0 && !has_policy_drift;
+    } else if has_policy_drift {
+        status.compliant = false;
     }
 
     let synced_at = Utc::now();
 
-    let (enrollment, spec) = match &state.store {
+    let (enrollment, spec, sequence) = upsert_synced_device(
+        &state.store,
+        req.device_id,
+        hostname,
+        req.platform,
+        req.form_factor,
+        status,
+        req.packages,
+        synced_at,
+    )
+    .await?;
+
+    let bundle = sign_device_bundle(&state, req.device_id, sequence, synced_at, &spec).await?;
+
+    Ok(Json(SyncResponse {
+        enrollment,
+        spec,
+        synced_at,
+        signed_bundle: Some(bundle),
+    }))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling validated sync fields for Postgres/memory upsert"
+)]
+async fn upsert_synced_device(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    hostname: String,
+    platform: Platform,
+    form_factor: FormFactor,
+    status: DeviceStatus,
+    packages: Option<PackageInventory>,
+    synced_at: chrono::DateTime<Utc>,
+) -> Result<(EnrollmentState, DeviceSpec, u64), ApiError> {
+    match store {
         DeviceStore::Postgres(pool) => {
-            let platform_json = serialize_enum(&req.platform)?;
-            let form_factor_json = serialize_enum(&req.form_factor)?;
+            let platform_json = serialize_enum(&platform)?;
+            let form_factor_json = serialize_enum(&form_factor)?;
             let enrollment_json = serialize_enum(&EnrollmentState::Enrolled)?;
             let default_spec = DeviceSpec::default();
 
             let row = sqlx::query(
                 r"
-                INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, packages, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, packages, updated_at, policy_sequence)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1)
                 ON CONFLICT (id) DO UPDATE SET
                     hostname = EXCLUDED.hostname,
                     platform = EXCLUDED.platform,
@@ -473,18 +584,19 @@ async fn sync_device(
                     enrollment = EXCLUDED.enrollment,
                     status = EXCLUDED.status,
                     packages = COALESCE(EXCLUDED.packages, devices.packages),
-                    updated_at = EXCLUDED.updated_at
-                RETURNING enrollment, spec
+                    updated_at = EXCLUDED.updated_at,
+                    policy_sequence = devices.policy_sequence + 1
+                RETURNING enrollment, spec, policy_sequence
                 ",
             )
-            .bind(req.device_id.as_uuid())
+            .bind(device_id.as_uuid())
             .bind(&hostname)
             .bind(&platform_json)
             .bind(&form_factor_json)
             .bind(&enrollment_json)
             .bind(sqlx::types::Json(&default_spec))
             .bind(sqlx::types::Json(&status))
-            .bind(req.packages.as_ref().map(sqlx::types::Json))
+            .bind(packages.as_ref().map(sqlx::types::Json))
             .bind(synced_at)
             .fetch_one(pool)
             .await
@@ -497,43 +609,73 @@ async fn sync_device(
             let enrollment: EnrollmentState = deserialize_enum(&enrolled_str)?;
             let spec: sqlx::types::Json<DeviceSpec> =
                 row.try_get("spec").map_err(|_| ApiError::Internal)?;
-            (enrollment, spec.0)
+            let seq_raw: i64 = row
+                .try_get("policy_sequence")
+                .map_err(|_| ApiError::Internal)?;
+            let sequence = u64::try_from(seq_raw).map_err(|_| ApiError::Internal)?;
+            Ok((enrollment, spec.0, sequence))
         }
         DeviceStore::Memory(map) => {
             let mut guard = map.write().await;
             let entry = guard
-                .entry(req.device_id)
+                .entry(device_id)
                 .and_modify(|existing| {
                     existing.record.hostname.clone_from(&hostname);
-                    existing.record.platform = req.platform;
-                    existing.record.form_factor = req.form_factor;
+                    existing.record.platform = platform;
+                    existing.record.form_factor = form_factor;
                     existing.record.enrollment = EnrollmentState::Enrolled;
                     existing.record.status = status.clone();
-                    if req.packages.is_some() {
-                        existing.packages.clone_from(&req.packages);
+                    if packages.is_some() {
+                        existing.packages.clone_from(&packages);
                     }
+                    existing.policy_sequence = existing.policy_sequence.saturating_add(1);
                 })
                 .or_insert_with(|| StoredDevice {
                     record: DeviceRecord {
-                        id: req.device_id,
+                        id: device_id,
                         hostname,
-                        platform: req.platform,
-                        form_factor: req.form_factor,
+                        platform,
+                        form_factor,
                         enrollment: EnrollmentState::Enrolled,
                         spec: DeviceSpec::default(),
                         status,
                     },
-                    packages: req.packages,
+                    packages,
+                    policy_sequence: 1,
                 });
-            (entry.record.enrollment, entry.record.spec.clone())
+            Ok((
+                entry.record.enrollment,
+                entry.record.spec.clone(),
+                entry.policy_sequence,
+            ))
         }
-    };
+    }
+}
 
-    Ok(Json(SyncResponse {
-        enrollment,
-        spec,
-        synced_at,
-    }))
+async fn sign_device_bundle(
+    state: &AppState,
+    device_id: DeviceId,
+    sequence: u64,
+    issued_at: chrono::DateTime<Utc>,
+    spec: &DeviceSpec,
+) -> Result<mdm_core::SignedPolicyBundle, ApiError> {
+    let active_key = {
+        let guard = state.signing_keys.read().await;
+        guard.last().cloned().ok_or(ApiError::Internal)?
+    };
+    active_key
+        .sign(&PolicyBundlePayload {
+            version: POLICY_BUNDLE_SCHEMA_VERSION,
+            device_id,
+            sequence,
+            issued_at,
+            expires_at: None,
+            spec: spec.clone(),
+        })
+        .map_err(|err| {
+            tracing::error!(%err, "failed to sign policy bundle");
+            ApiError::Internal
+        })
 }
 
 fn parse_device_id(id: &str) -> Result<DeviceId, ApiError> {
@@ -673,6 +815,8 @@ mod tests {
                 last_seen: Utc::now(),
                 package_summary: PackageSummary::default(),
                 facts: BTreeMap::new(),
+                policy_statuses: Vec::new(),
+                applied_policy_sequence: None,
             },
             packages: Some(inv),
         };
@@ -748,6 +892,8 @@ mod tests {
                 last_seen: Utc::now(),
                 package_summary: PackageSummary::default(),
                 facts: BTreeMap::new(),
+                policy_statuses: Vec::new(),
+                applied_policy_sequence: None,
             },
             packages: None,
         };
@@ -766,6 +912,154 @@ mod tests {
             .await
             .expect("sync call");
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn sync_returns_verifiable_signed_bundle_with_monotonic_sequence() {
+        let signing_key =
+            Arc::new(PolicySigningKey::generate("api-k1").expect("generate signing key"));
+        let state = AppState::in_memory_with_signing_key(None, signing_key);
+        let app = build_router(state, &[]);
+        let device_id = DeviceId::new();
+
+        let keys_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/policy-keys")
+                    .body(Body::empty())
+                    .expect("build keys request"),
+            )
+            .await
+            .expect("fetch policy keys");
+        assert_eq!(keys_resp.status(), StatusCode::OK);
+        let keys_bytes = axum::body::to_bytes(keys_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read keys body");
+        let keys_payload: PolicyKeysResponse =
+            serde_json::from_slice(&keys_bytes).expect("parse keys");
+        let keyring =
+            mdm_core::PolicyKeyRing::from_keys(&keys_payload.keys).expect("build keyring");
+
+        let mut last_seq = 0;
+        for expected_seq in [1_u64, 2_u64] {
+            let sync_req = SyncRequest {
+                device_id,
+                hostname: "fedora45-ws-02".to_owned(),
+                platform: Platform::Fedora,
+                form_factor: FormFactor::Desktop,
+                status: DeviceStatus {
+                    os_version: "45".to_owned(),
+                    compliant: true,
+                    last_seen: Utc::now(),
+                    package_summary: PackageSummary::default(),
+                    facts: BTreeMap::new(),
+                    policy_statuses: Vec::new(),
+                    applied_policy_sequence: None,
+                },
+                packages: None,
+            };
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sync")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&sync_req).expect("serialize sync request"),
+                        ))
+                        .expect("build sync request"),
+                )
+                .await
+                .expect("call sync");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .expect("read sync body");
+            let sync_resp: SyncResponse = serde_json::from_slice(&bytes).expect("parse sync");
+            let bundle = sync_resp
+                .signed_bundle
+                .expect("sync response must carry signed_bundle");
+            let verified = keyring
+                .verify(&bundle, device_id, last_seq, Utc::now())
+                .expect("verify bundle");
+            assert_eq!(verified.sequence, expected_seq);
+            last_seq = verified.sequence;
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_key_rotation_exposes_old_and_new_keys() {
+        let initial_key =
+            Arc::new(PolicySigningKey::generate("api-k1").expect("generate initial key"));
+        let state = AppState::in_memory_with_signing_key(None, initial_key);
+        let rotated_key = PolicySigningKey::generate("api-k2").expect("generate rotated key");
+        state.rotate_signing_key(rotated_key).await;
+
+        let app = build_router(state, &[]);
+        let keys_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/policy-keys")
+                    .body(Body::empty())
+                    .expect("build keys request"),
+            )
+            .await
+            .expect("fetch policy keys");
+        let keys_bytes = axum::body::to_bytes(keys_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read keys body");
+        let keys_payload: PolicyKeysResponse =
+            serde_json::from_slice(&keys_bytes).expect("parse keys");
+        let key_ids: Vec<&str> = keys_payload
+            .keys
+            .iter()
+            .map(|k| k.key_id.as_str())
+            .collect();
+        assert_eq!(key_ids, vec!["api-k1", "api-k2"]);
+
+        let device_id = DeviceId::new();
+        let sync_req = SyncRequest {
+            device_id,
+            hostname: "fedora45-ws-03".to_owned(),
+            platform: Platform::Fedora,
+            form_factor: FormFactor::Desktop,
+            status: DeviceStatus {
+                os_version: "45".to_owned(),
+                compliant: true,
+                last_seen: Utc::now(),
+                package_summary: PackageSummary::default(),
+                facts: BTreeMap::new(),
+                policy_statuses: Vec::new(),
+                applied_policy_sequence: None,
+            },
+            packages: None,
+        };
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize sync"),
+                    ))
+                    .expect("build sync"),
+            )
+            .await
+            .expect("call sync");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .expect("read sync");
+        let sync_resp: SyncResponse = serde_json::from_slice(&bytes).expect("parse sync");
+        let bundle = sync_resp.signed_bundle.expect("signed bundle");
+        assert_eq!(bundle.key_id, "api-k2");
+
+        let keyring =
+            mdm_core::PolicyKeyRing::from_keys(&keys_payload.keys).expect("build keyring");
+        assert!(keyring.verify(&bundle, device_id, 0, Utc::now()).is_ok());
     }
 
     #[tokio::test]
