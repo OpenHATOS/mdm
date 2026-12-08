@@ -593,7 +593,7 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
-                state: DeviceState::Unknown,
+                state: DeviceState::Stale,
             },
         };
 

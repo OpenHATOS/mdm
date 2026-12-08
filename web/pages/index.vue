@@ -14,9 +14,19 @@
     </div>
 
     <div class="kpi-grid">
+      <div class="kpi-card" :class="{ 'kpi-alert': (compliance?.fleet_score ?? 100) < 80 }">
+        <span class="kpi-label">Fleet Compliance Score</span>
+        <strong class="kpi-value">{{ compliance?.fleet_score ?? 100 }}%</strong>
+      </div>
       <div class="kpi-card">
         <span class="kpi-label">Registered Devices</span>
         <strong class="kpi-value">{{ totalDevices }}</strong>
+      </div>
+      <div class="kpi-card" :class="{ 'kpi-alert': (compliance?.counts_by_state.non_compliant ?? 0) > 0 }">
+        <span class="kpi-label">Non-Compliant / At Risk</span>
+        <strong class="kpi-value">
+          {{ compliance?.counts_by_state.non_compliant ?? 0 }} / {{ compliance?.counts_by_state.at_risk ?? 0 }}
+        </strong>
       </div>
       <div class="kpi-card" :class="{ 'kpi-alert': devicesNeedingPatches > 0 }">
         <span class="kpi-label">Devices Needing Security Patches</span>
@@ -26,6 +36,16 @@
         <span class="kpi-label">Unapplied Security Advisories</span>
         <strong class="kpi-value">{{ totalSecurityAdvisories }}</strong>
       </div>
+    </div>
+
+    <div v-if="compliance && compliance.top_failing_checks.length > 0" class="card" style="margin-bottom: 1rem;">
+      <h2>Top Failing Checks</h2>
+      <ul>
+        <li v-for="item in compliance.top_failing_checks" :key="item.check_id">
+          <strong>{{ item.title }}</strong> (<code>{{ item.check_id }}</code>) —
+          {{ item.failing_devices }} device(s) ({{ item.severity }})
+        </li>
+      </ul>
     </div>
 
     <p v-if="error" class="error">
@@ -41,6 +61,7 @@
       <thead>
         <tr>
           <th>Hostname</th>
+          <th>State</th>
           <th>OS / Platform</th>
           <th>Enrollment</th>
           <th>Packages</th>
@@ -58,6 +79,11 @@
             <NuxtLink :to="`/devices/${device.id}`" class="device-link">
               {{ device.hostname }}
             </NuxtLink>
+          </td>
+          <td>
+            <span class="badge" :class="device.status.state === 'compliant' ? 'badge-ok' : 'sev-important'">
+              {{ device.status.state ?? (device.status.compliant ? 'compliant' : 'at_risk') }}
+            </span>
           </td>
           <td>
             <div>{{ device.status.os_version }}</div>
@@ -88,9 +114,10 @@
 </template>
 
 <script setup lang="ts">
-const { baseUrl, listDevices } = useMdmApi()
+const { baseUrl, listDevices, getFleetCompliance } = useMdmApi()
 const securityOnlyFilter = ref(false)
 const { data: devices, pending, error, refresh } = await useAsyncData('devices', () => listDevices(false))
+const { data: compliance } = await useAsyncData('fleet-compliance', () => getFleetCompliance())
 
 const allDevices = computed(() => devices.value ?? [])
 const totalDevices = computed(() => allDevices.value.length)

@@ -1,10 +1,13 @@
 import type {
   AdminSessionInfo,
   BootstrapCompleteRequest,
+  CheckDefinition,
+  DeviceChecksResponse,
   DeviceListResponse,
   DeviceRecord,
   FirmwareInventory,
   FlatpakInventory,
+  FleetComplianceReport,
   PackageInventory,
   PasskeyAssertionRequest,
   PasskeyChallengeResponse,
@@ -102,6 +105,18 @@ export function useMdmApi() {
     return apiFetch<FirmwareInventory>(`/api/v1/devices/${encodeURIComponent(id)}/firmware`)
   }
 
+  async function listCheckCatalog(): Promise<CheckDefinition[]> {
+    return apiFetch<CheckDefinition[]>('/api/v1/checks')
+  }
+
+  async function getDeviceChecks(id: string): Promise<DeviceChecksResponse> {
+    return apiFetch<DeviceChecksResponse>(`/api/v1/devices/${encodeURIComponent(id)}/checks`)
+  }
+
+  async function getFleetCompliance(): Promise<FleetComplianceReport> {
+    return apiFetch<FleetComplianceReport>('/api/v1/fleet/compliance')
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -120,6 +135,9 @@ export function useMdmApi() {
     getDevicePackages,
     getDeviceFlatpaks,
     getDeviceFirmware,
+    listCheckCatalog,
+    getDeviceChecks,
+    getFleetCompliance,
     checkHealth,
   }
 }

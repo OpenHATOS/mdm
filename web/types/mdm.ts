@@ -137,6 +137,7 @@ export interface DiskEncryptionPosture {
 export interface DeviceStatus {
   os_version: string
   compliant: boolean
+  state?: 'compliant' | 'at_risk' | 'non_compliant' | 'stale'
   last_seen: string
   package_summary: PackageSummary
   facts: Record<string, string>
@@ -144,6 +145,57 @@ export interface DeviceStatus {
   flatpak_summary?: FlatpakSummary | null
   firmware_summary?: FirmwareSummary | null
   disk_encryption?: DiskEncryptionPosture | null
+  check_results?: CheckResult[]
+}
+
+export type CheckStatus = 'pass' | 'fail' | 'error' | 'not_applicable' | 'unknown'
+export type CheckMode = 'off' | 'report' | 'enforce'
+export type CheckSeverity = 'critical' | 'high' | 'medium' | 'low'
+
+export interface CheckDefinition {
+  id: string
+  title: string
+  description: string
+  area: string
+  severity: CheckSeverity
+  default_mode: CheckMode
+  remediation_hint: string
+}
+
+export interface CheckResult {
+  check_id: string
+  status: CheckStatus
+  mode: CheckMode
+  summary: string
+  details?: string | null
+  remediation_hint?: string | null
+  evaluated_at: string
+  duration_ms: number
+}
+
+export interface DeviceChecksResponse {
+  device_id: string
+  state: 'compliant' | 'at_risk' | 'non_compliant' | 'stale'
+  score: number
+  results: CheckResult[]
+  excepted_checks: string[]
+}
+
+export interface FleetComplianceReport {
+  fleet_score: number
+  total_devices: number
+  counts_by_state: {
+    compliant: number
+    at_risk: number
+    non_compliant: number
+    stale: number
+  }
+  top_failing_checks: {
+    check_id: string
+    title: string
+    severity: CheckSeverity
+    failing_devices: number
+  }[]
 }
 
 export interface DeviceRecord {
