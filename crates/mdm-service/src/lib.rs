@@ -10,6 +10,7 @@ pub mod firmware;
 pub mod flatpak;
 pub mod identity;
 pub mod package_remediation;
+pub mod posture;
 pub mod reconciler;
 pub mod repo_audit;
 pub mod secrets;
@@ -215,6 +216,7 @@ impl ServiceState {
                 flatpak_summary: None,
                 firmware_summary: None,
                 disk_encryption: None,
+                security_posture: None,
             },
         };
 
@@ -349,15 +351,17 @@ impl ServiceState {
         if !self.collect_packages {
             return;
         }
-        let require_disk_encryption = {
+        let (require_disk_encryption, mandatory_checks) = {
             let guard = self.inner.read().await;
-            guard.device.spec.require_disk_encryption
+            let req_fde = guard.device.spec.require_disk_encryption
                 || guard
                     .device
                     .spec
                     .policies
                     .get("security.disk_encryption.required")
-                    .is_some_and(|v| v == "true")
+                    .is_some_and(|v| v == "true");
+            let mandatory = posture::parse_mandatory_checks(&guard.device.spec.policies);
+            (req_fde, mandatory)
         };
         let collected = tokio::task::spawn_blocking(move || {
             let inv = fedora_packages::collect_fedora_inventory();
@@ -371,13 +375,14 @@ impl ServiceState {
                 &storage::SystemStorageExecutor,
                 require_disk_encryption,
             );
+            let security_posture = posture::collect_local_security_posture(&mandatory_checks);
             (
                 inv,
                 reboot,
                 repo_audit,
                 flatpak_inv,
                 firmware_inv,
-                disk_posture,
+                (disk_posture, security_posture),
             )
         })
         .await;
@@ -388,20 +393,22 @@ impl ServiceState {
                 repo_audit_report,
                 flatpak_inv,
                 firmware_inv,
-                disk_posture,
+                (disk_posture, security_posture),
             )) => {
                 let mut guard = self.inner.write().await;
                 guard.device.status.package_summary = inventory.summary.clone();
                 guard.device.status.compliant = inventory.summary.security_updates_count == 0
                     && repo_audit_report.compliant
                     && firmware_inv.summary.pending_security_updates == 0
-                    && disk_posture.compliant;
+                    && disk_posture.compliant
+                    && security_posture.compliant;
                 guard.device.status.last_seen = inventory.collected_at;
                 guard.device.status.reboot_required = reboot_required;
                 guard.device.status.repo_audit = Some(repo_audit_report);
                 guard.device.status.flatpak_summary = Some(flatpak_inv.summary.clone());
                 guard.device.status.firmware_summary = Some(firmware_inv.summary.clone());
                 guard.device.status.disk_encryption = Some(disk_posture);
+                guard.device.status.security_posture = Some(security_posture);
                 guard.packages = Some(inventory);
                 guard.flatpak = Some(flatpak_inv);
                 guard.firmware = Some(firmware_inv);

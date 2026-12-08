@@ -232,6 +232,42 @@
           </tbody>
         </table>
       </div>
+
+      <div v-if="device.status.security_posture" class="card">
+        <div class="title-row">
+          <h2>Security Posture &amp; Kernel Hardening</h2>
+          <span
+            class="badge"
+            :class="device.status.security_posture.compliant ? 'badge-ok' : 'badge-warn'"
+          >
+            {{ device.status.security_posture.compliant ? 'Compliant' : 'Non-compliant' }}
+          </span>
+        </div>
+        <p class="subtitle">
+          Passed: {{ device.status.security_posture.passed_count }} ·
+          Failed: {{ device.status.security_posture.failed_count }}
+        </p>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Check</th>
+              <th>Status</th>
+              <th>Observed</th>
+              <th>Expected</th>
+              <th>Mandatory</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="chk in device.status.security_posture.checks" :key="chk.id">
+              <td><code>{{ chk.id }}</code></td>
+              <td>{{ chk.status }}</td>
+              <td>{{ chk.observed }}</td>
+              <td>{{ chk.expected }}</td>
+              <td>{{ chk.mandatory ? 'Yes' : 'No' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 </template>

@@ -83,21 +83,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             if cli.json {
                 Ok(serde_json::to_string_pretty(&status)?)
             } else {
-                let api = status.api_url.as_deref().unwrap_or("(standalone)");
-                let pkg = &status.device.status.package_summary;
-                Ok(format!(
-                    "Device:           {} ({})\nPlatform:         {}\nOS Version:       {}\nEnrollment:       {:?}\nAPI URL:          {api}\nCompliant:        {}\nReboot Required:  {}\nInstalled Pkgs:   {}\nUpdates Avail:    {}\nSecurity Patches: {}",
-                    status.device.hostname,
-                    status.device.id,
-                    status.device.platform,
-                    status.device.status.os_version,
-                    status.device.enrollment,
-                    status.device.status.compliant,
-                    status.device.status.reboot_required,
-                    pkg.installed_count,
-                    pkg.updates_available_count,
-                    pkg.security_updates_count,
-                ))
+                Ok(format_status_output(&status))
             }
         }
         Command::Packages { security_only } => {
@@ -214,6 +200,51 @@ fn format_packages_output(inv: &mdm_core::PackageInventory) -> String {
         }
     }
     out.trim_end().to_owned()
+}
+
+fn format_status_output(status: &mdm_ipc::LocalServiceStatus) -> String {
+    let api = status.api_url.as_deref().unwrap_or("(standalone)");
+    let pkg = &status.device.status.package_summary;
+    let mut out = format!(
+        "Device:           {} ({})\nPlatform:         {}\nOS Version:       {}\nEnrollment:       {:?}\nAPI URL:          {api}\nCompliant:        {}\nReboot Required:  {}\nInstalled Pkgs:   {}\nUpdates Avail:    {}\nSecurity Patches: {}",
+        status.device.hostname,
+        status.device.id,
+        status.device.platform,
+        status.device.status.os_version,
+        status.device.enrollment,
+        status.device.status.compliant,
+        status.device.status.reboot_required,
+        pkg.installed_count,
+        pkg.updates_available_count,
+        pkg.security_updates_count,
+    );
+    if let Some(ref posture) = status.device.status.security_posture {
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "\nSecurity Posture: {} ({} passed, {} failed)",
+            if posture.compliant {
+                "compliant"
+            } else {
+                "non-compliant"
+            },
+            posture.passed_count,
+            posture.failed_count
+        );
+        for check in &posture.checks {
+            if check.status == mdm_core::CheckStatus::Fail {
+                let _ = write!(
+                    out,
+                    "\n  FAIL {}{}: observed={}, expected={}",
+                    check.id,
+                    if check.mandatory { " [mandatory]" } else { "" },
+                    check.observed,
+                    check.expected
+                );
+            }
+        }
+    }
+    out
 }
 
 fn format_firmware_output(inv: &mdm_core::FirmwareInventory) -> String {

@@ -1660,6 +1660,7 @@ async fn enroll_csr(
         flatpak_summary: None,
         firmware_summary: None,
         disk_encryption: None,
+        security_posture: None,
     };
 
     let (enrollment, _, _) = upsert_synced_device(
@@ -2101,6 +2102,7 @@ mod tests {
                 flatpak_summary: None,
                 firmware_summary: None,
                 disk_encryption: None,
+                security_posture: None,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -2172,6 +2174,7 @@ mod tests {
                     flatpak_summary: None,
                     firmware_summary: None,
                     disk_encryption: None,
+                    security_posture: None,
                 },
                 packages: None,
                 tamper_events: Vec::new(),
@@ -2259,6 +2262,7 @@ mod tests {
                 flatpak_summary: None,
                 firmware_summary: None,
                 disk_encryption: None,
+                security_posture: None,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -2310,6 +2314,7 @@ mod tests {
                 flatpak_summary: None,
                 firmware_summary: None,
                 disk_encryption: None,
+                security_posture: None,
             },
             packages: None,
             tamper_events: Vec::new(),

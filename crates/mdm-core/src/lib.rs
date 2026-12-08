@@ -5,6 +5,7 @@ pub mod flatpak;
 pub mod mtls;
 pub mod packages;
 pub mod policy;
+pub mod posture;
 pub mod repo_audit;
 pub mod storage;
 
@@ -13,6 +14,7 @@ pub use flatpak::*;
 pub use mtls::*;
 pub use packages::*;
 pub use policy::*;
+pub use posture::*;
 pub use repo_audit::*;
 pub use storage::*;
 
@@ -345,6 +347,9 @@ pub struct DeviceStatus {
     /// LUKS2 and Stratis full-disk encryption posture.
     #[serde(default)]
     pub disk_encryption: Option<DiskEncryptionPosture>,
+    /// Secure Boot, `SELinux`, and Fedora 45 Kernel 7.2 hardening posture report.
+    #[serde(default)]
+    pub security_posture: Option<SecurityPostureReport>,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -578,6 +583,7 @@ mod tests {
                 flatpak_summary: None,
                 firmware_summary: None,
                 disk_encryption: None,
+                security_posture: None,
             },
         };
 

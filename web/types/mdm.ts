@@ -134,6 +134,24 @@ export interface DiskEncryptionPosture {
   notes: string[]
 }
 
+export type CheckStatus = 'pass' | 'fail' | 'warn' | 'unknown'
+
+export interface PostureCheckResult {
+  id: string
+  title: string
+  status: CheckStatus
+  observed: string
+  expected: string
+  mandatory: boolean
+}
+
+export interface SecurityPostureReport {
+  compliant: boolean
+  passed_count: number
+  failed_count: number
+  checks: PostureCheckResult[]
+}
+
 export interface DeviceStatus {
   os_version: string
   compliant: boolean
@@ -144,6 +162,7 @@ export interface DeviceStatus {
   flatpak_summary?: FlatpakSummary | null
   firmware_summary?: FirmwareSummary | null
   disk_encryption?: DiskEncryptionPosture | null
+  security_posture?: SecurityPostureReport | null
 }
 
 export interface DeviceRecord {
