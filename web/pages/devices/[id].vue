@@ -195,6 +195,43 @@
           </tbody>
         </table>
       </div>
+
+      <div v-if="device.status.disk_encryption" class="card">
+        <div class="title-row">
+          <h2>Disk Encryption (LUKS2 / Stratis)</h2>
+          <span
+            class="badge"
+            :class="device.status.disk_encryption.compliant ? 'badge-ok' : 'badge-warn'"
+          >
+            {{ device.status.disk_encryption.compliant ? 'Encrypted' : 'Non-compliant' }}
+          </span>
+        </div>
+        <p class="subtitle">
+          Root: {{ device.status.disk_encryption.root_encrypted ? 'Yes' : 'No' }} ·
+          /home: {{ device.status.disk_encryption.home_encrypted ? 'Yes' : 'No' }} ·
+          TPM 2.0 auto-unlock: {{ device.status.disk_encryption.tpm2_auto_unlock ? 'Bound' : 'Not bound' }}
+        </p>
+        <table v-if="device.status.disk_encryption.volumes.length > 0" class="data-table">
+          <thead>
+            <tr>
+              <th>Mount</th>
+              <th>Device</th>
+              <th>Backend</th>
+              <th>Cipher</th>
+              <th>Auto-Unlock</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="vol in device.status.disk_encryption.volumes" :key="`${vol.mount_point}-${vol.device_path}`">
+              <td><code>{{ vol.mount_point }}</code></td>
+              <td><code>{{ vol.device_path }}</code></td>
+              <td>{{ vol.backend }}</td>
+              <td>{{ vol.cipher ?? '—' }}</td>
+              <td>{{ vol.tpm2_bound ? 'TPM2' : vol.clevis_bound ? 'Clevis' : 'Passphrase' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 </template>

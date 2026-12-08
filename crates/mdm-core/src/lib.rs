@@ -6,6 +6,7 @@ pub mod mtls;
 pub mod packages;
 pub mod policy;
 pub mod repo_audit;
+pub mod storage;
 
 pub use firmware::*;
 pub use flatpak::*;
@@ -13,6 +14,7 @@ pub use mtls::*;
 pub use packages::*;
 pub use policy::*;
 pub use repo_audit::*;
+pub use storage::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -299,6 +301,9 @@ pub struct DeviceSpec {
     /// Declarative Flatpak remote and application policy.
     #[serde(default)]
     pub flatpak: Option<FlatpakPolicySpec>,
+    /// Whether full-disk encryption (LUKS2/Stratis) is required for `/` and `/home`.
+    #[serde(default)]
+    pub require_disk_encryption: bool,
 }
 
 /// Observed state reported by a device agent.
@@ -337,6 +342,9 @@ pub struct DeviceStatus {
     /// Compact `fwupd` firmware and Host Security ID (HSI) summary.
     #[serde(default)]
     pub firmware_summary: Option<FirmwareSummary>,
+    /// LUKS2 and Stratis full-disk encryption posture.
+    #[serde(default)]
+    pub disk_encryption: Option<DiskEncryptionPosture>,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -549,6 +557,7 @@ mod tests {
                 packages: vec!["mdm-service".to_owned()],
                 managed_repos: Vec::new(),
                 flatpak: None,
+                require_disk_encryption: false,
             },
             status: DeviceStatus {
                 os_version: "Fedora Linux 45 (Workstation Edition)".to_owned(),
@@ -568,6 +577,7 @@ mod tests {
                 repo_audit: None,
                 flatpak_summary: None,
                 firmware_summary: None,
+                disk_encryption: None,
             },
         };
 

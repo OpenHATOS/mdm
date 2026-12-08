@@ -13,6 +13,7 @@ pub mod package_remediation;
 pub mod reconciler;
 pub mod repo_audit;
 pub mod secrets;
+pub mod storage;
 
 use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
 use axum::{
@@ -213,6 +214,7 @@ impl ServiceState {
                 repo_audit: None,
                 flatpak_summary: None,
                 firmware_summary: None,
+                disk_encryption: None,
             },
         };
 
@@ -347,7 +349,17 @@ impl ServiceState {
         if !self.collect_packages {
             return;
         }
-        let collected = tokio::task::spawn_blocking(|| {
+        let require_disk_encryption = {
+            let guard = self.inner.read().await;
+            guard.device.spec.require_disk_encryption
+                || guard
+                    .device
+                    .spec
+                    .policies
+                    .get("security.disk_encryption.required")
+                    .is_some_and(|v| v == "true")
+        };
+        let collected = tokio::task::spawn_blocking(move || {
             let inv = fedora_packages::collect_fedora_inventory();
             let reboot = package_remediation::PackageExecutor::detect_reboot_required(
                 &package_remediation::SystemDnf5Executor,
@@ -355,26 +367,46 @@ impl ServiceState {
             let repo_audit = repo_audit::collect_local_repo_audit(None);
             let flatpak_inv = flatpak::collect_local_flatpak_inventory();
             let firmware_inv = firmware::collect_local_firmware_inventory();
-            (inv, reboot, repo_audit, flatpak_inv, firmware_inv)
+            let disk_posture = storage::collect_disk_encryption_posture(
+                &storage::SystemStorageExecutor,
+                require_disk_encryption,
+            );
+            (
+                inv,
+                reboot,
+                repo_audit,
+                flatpak_inv,
+                firmware_inv,
+                disk_posture,
+            )
         })
         .await;
         match collected {
-            Ok((Ok(inventory), reboot_required, repo_audit_report, flatpak_inv, firmware_inv)) => {
+            Ok((
+                Ok(inventory),
+                reboot_required,
+                repo_audit_report,
+                flatpak_inv,
+                firmware_inv,
+                disk_posture,
+            )) => {
                 let mut guard = self.inner.write().await;
                 guard.device.status.package_summary = inventory.summary.clone();
                 guard.device.status.compliant = inventory.summary.security_updates_count == 0
                     && repo_audit_report.compliant
-                    && firmware_inv.summary.pending_security_updates == 0;
+                    && firmware_inv.summary.pending_security_updates == 0
+                    && disk_posture.compliant;
                 guard.device.status.last_seen = inventory.collected_at;
                 guard.device.status.reboot_required = reboot_required;
                 guard.device.status.repo_audit = Some(repo_audit_report);
                 guard.device.status.flatpak_summary = Some(flatpak_inv.summary.clone());
                 guard.device.status.firmware_summary = Some(firmware_inv.summary.clone());
+                guard.device.status.disk_encryption = Some(disk_posture);
                 guard.packages = Some(inventory);
                 guard.flatpak = Some(flatpak_inv);
                 guard.firmware = Some(firmware_inv);
             }
-            Ok((Err(err), _, _, _, _)) => {
+            Ok((Err(err), _, _, _, _, _)) => {
                 tracing::warn!(%err, "package inventory collection failed");
             }
             Err(err) => {
@@ -1321,6 +1353,7 @@ mod tests {
             packages: Vec::new(),
             managed_repos: Vec::new(),
             flatpak: None,
+            require_disk_encryption: false,
         };
         let valid_bundle = sign_test_bundle(&signing_key, device_id, 2, valid_spec.clone());
 
@@ -1337,6 +1370,7 @@ mod tests {
                 packages: Vec::new(),
                 managed_repos: Vec::new(),
                 flatpak: None,
+                require_disk_encryption: false,
             },
         );
 
@@ -1433,6 +1467,7 @@ mod tests {
             packages: Vec::new(),
             managed_repos: Vec::new(),
             flatpak: None,
+            require_disk_encryption: false,
         };
         let bundle = signing_key
             .sign(&mdm_core::PolicyBundlePayload {

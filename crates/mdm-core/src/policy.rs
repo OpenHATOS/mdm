@@ -484,6 +484,7 @@ mod tests {
                 packages: vec!["mdm-service".to_owned()],
                 managed_repos: Vec::new(),
                 flatpak: None,
+                require_disk_encryption: false,
             },
         }
     }
