@@ -11,6 +11,7 @@ pub mod firmware;
 pub mod flatpak;
 pub mod identity;
 pub mod package_remediation;
+pub mod providers;
 pub mod reconciler;
 pub mod repo_audit;
 pub mod secrets;
@@ -138,6 +139,7 @@ pub struct ServiceState {
     policy_keyring: PolicyKeyRing,
     reconciler: Arc<ReconciliationEngine>,
     check_engine: Arc<checks::CheckEngine>,
+    provider_cache: Arc<std::sync::RwLock<providers::ProviderInventoryCache>>,
     authorizer: Arc<dyn LocalAuthorizer>,
 }
 
@@ -227,6 +229,20 @@ impl ServiceState {
             },
         };
 
+        let provider_cache = Arc::new(std::sync::RwLock::new(
+            providers::ProviderInventoryCache::default(),
+        ));
+        let mut check_engine = checks::CheckEngine::default();
+        check_engine.register(Arc::new(providers::PackagesCheckProvider::new(Arc::clone(
+            &provider_cache,
+        ))));
+        check_engine.register(Arc::new(providers::FlatpakCheckProvider::new(Arc::clone(
+            &provider_cache,
+        ))));
+        check_engine.register(Arc::new(providers::FirmwareCheckProvider::new(Arc::clone(
+            &provider_cache,
+        ))));
+
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
                 device,
@@ -249,7 +265,8 @@ impl ServiceState {
             apply_package_remediation: config.apply_package_remediation,
             policy_keyring,
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
-            check_engine: Arc::new(checks::CheckEngine::default()),
+            check_engine: Arc::new(check_engine),
+            provider_cache,
             authorizer: Arc::new(PolkitAuthorizer {
                 require_peer_cred: config.socket_path.is_some(),
             }),
@@ -317,6 +334,16 @@ impl ServiceState {
             )
         };
 
+        {
+            let guard = self.inner.read().await;
+            if let Ok(mut cache) = self.provider_cache.write() {
+                cache.packages.clone_from(&guard.packages);
+                cache.repo_audit.clone_from(&guard.device.status.repo_audit);
+                cache.reboot_required = guard.device.status.reboot_required;
+                cache.flatpak.clone_from(&guard.flatpak);
+                cache.firmware.clone_from(&guard.firmware);
+            }
+        }
         let report = self.reconciler.reconcile(&spec, &ctx);
         let check_ctx = checks::CheckContext::system(ctx.facts.clone());
         let check_results = self
@@ -417,19 +444,22 @@ impl ServiceState {
             )) => {
                 let mut guard = self.inner.write().await;
                 guard.device.status.package_summary = inventory.summary.clone();
-                guard.device.status.compliant = inventory.summary.security_updates_count == 0
-                    && repo_audit_report.compliant
-                    && firmware_inv.summary.pending_security_updates == 0
-                    && disk_posture.compliant;
                 guard.device.status.last_seen = inventory.collected_at;
                 guard.device.status.reboot_required = reboot_required;
-                guard.device.status.repo_audit = Some(repo_audit_report);
+                guard.device.status.repo_audit = Some(repo_audit_report.clone());
                 guard.device.status.flatpak_summary = Some(flatpak_inv.summary.clone());
                 guard.device.status.firmware_summary = Some(firmware_inv.summary.clone());
                 guard.device.status.disk_encryption = Some(disk_posture);
-                guard.packages = Some(inventory);
-                guard.flatpak = Some(flatpak_inv);
-                guard.firmware = Some(firmware_inv);
+                guard.packages = Some(inventory.clone());
+                guard.flatpak = Some(flatpak_inv.clone());
+                guard.firmware = Some(firmware_inv.clone());
+                if let Ok(mut cache) = self.provider_cache.write() {
+                    cache.packages = Some(inventory);
+                    cache.repo_audit = Some(repo_audit_report);
+                    cache.reboot_required = reboot_required;
+                    cache.flatpak = Some(flatpak_inv);
+                    cache.firmware = Some(firmware_inv);
+                }
             }
             Ok((Err(err), _, _, _, _, _)) => {
                 tracing::warn!(%err, "package inventory collection failed");
