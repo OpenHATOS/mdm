@@ -38,7 +38,7 @@ jobs:
           cp target/release/mdm target/release/mdm-serviced target/release/mdm-gui target/release/mdm-api dist/
           cp mdm-sbom.cdx.json dist/ || true
           (cd dist && sha256sum mdm mdm-serviced mdm-gui mdm-api > SHA256SUMS.txt)
-      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: "dist/*"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
