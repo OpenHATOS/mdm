@@ -5,6 +5,7 @@
 //! a remote `mdm-api` server when configured.
 
 pub mod auth;
+pub mod browser_provider;
 pub mod checks;
 pub mod desktop_provider;
 pub mod dns_trust_provider;
@@ -262,6 +263,7 @@ impl ServiceState {
         check_engine.register(Arc::new(desktop_provider::DesktopCheckProvider));
         check_engine.register(Arc::new(network_provider::NetworkCheckProvider));
         check_engine.register(Arc::new(dns_trust_provider::DnsTrustCheckProvider));
+        check_engine.register(Arc::new(browser_provider::BrowserCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
