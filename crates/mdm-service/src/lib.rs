@@ -25,6 +25,7 @@ pub mod providers;
 pub mod reconciler;
 pub mod repo_audit;
 pub mod secrets;
+pub mod ssh_provider;
 pub mod storage;
 pub mod storage_provider;
 pub mod updates_auto_provider;
@@ -270,6 +271,7 @@ impl ServiceState {
         check_engine.register(Arc::new(accounts_provider::AccountsCheckProvider));
         check_engine.register(Arc::new(updates_auto_provider::AutoUpdatesCheckProvider));
         check_engine.register(Arc::new(crypto_provider::CryptoCheckProvider));
+        check_engine.register(Arc::new(ssh_provider::SshCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
