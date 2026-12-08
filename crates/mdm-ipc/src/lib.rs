@@ -51,6 +51,26 @@ pub struct SyncOutcome {
     pub timestamp: DateTime<Utc>,
 }
 
+/// Request sent by CLI or GUI to unenroll the device using a server-issued token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnenrollRequest {
+    /// Time-bound, single-use unenrollment token issued by `mdm-api`.
+    pub token: String,
+}
+
+/// Outcome of a local unenrollment request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnenrollOutcome {
+    /// Whether the device was successfully unenrolled.
+    pub unenrolled: bool,
+    /// Resulting enrollment state.
+    pub enrollment: EnrollmentState,
+    /// Human-readable status summary.
+    pub message: String,
+    /// Timestamp when the operation completed.
+    pub timestamp: DateTime<Utc>,
+}
+
 /// Errors returned by [`LocalServiceClient`].
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
@@ -166,6 +186,17 @@ impl LocalServiceClient {
     pub async fn sync(&self) -> Result<SyncOutcome, IpcError> {
         let url = format!("{}/v1/sync", self.base_url);
         let resp = self.http.post(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Requests local unenrollment using a server-issued, time-bound token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or if the token/authorization is rejected.
+    pub async fn unenroll(&self, req: &UnenrollRequest) -> Result<UnenrollOutcome, IpcError> {
+        let url = format!("{}/v1/unenroll", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
         parse_json_response(resp).await
     }
 

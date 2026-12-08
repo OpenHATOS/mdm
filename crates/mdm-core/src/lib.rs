@@ -306,6 +306,9 @@ pub struct DeviceStatus {
     /// Highest verified policy bundle sequence number applied on the device.
     #[serde(default)]
     pub applied_policy_sequence: Option<u64>,
+    /// Recent tamper or failed unenrollment events observed by the agent.
+    #[serde(default)]
+    pub tamper_events: Vec<TamperEvent>,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -343,6 +346,9 @@ pub struct SyncRequest {
     /// Full package and security advisory inventory, when collected.
     #[serde(default)]
     pub packages: Option<PackageInventory>,
+    /// Tamper or failed unenrollment events reported by the agent.
+    #[serde(default)]
+    pub tamper_events: Vec<TamperEvent>,
 }
 
 /// Response returned by the remote Web API containing the latest desired state.
@@ -357,6 +363,82 @@ pub struct SyncResponse {
     /// Ed25519-signed policy bundle envelope for offline verification and replay protection.
     #[serde(default)]
     pub signed_bundle: Option<SignedPolicyBundle>,
+}
+
+/// Classification of agent tamper or unauthorized unenrollment attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TamperEventKind {
+    /// Local unenrollment attempted with a missing or invalid token.
+    InvalidUnenrollToken,
+    /// Local unenrollment attempted with an expired token.
+    ExpiredUnenrollToken,
+    /// Local unenrollment attempted without server authorization or while offline.
+    UnauthorizedUnenrollAttempt,
+    /// Signed policy bundle failed signature, device, sequence, or expiry verification.
+    PolicyBundleTampered,
+}
+
+impl fmt::Display for TamperEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::InvalidUnenrollToken => "invalid-unenroll-token",
+            Self::ExpiredUnenrollToken => "expired-unenroll-token",
+            Self::UnauthorizedUnenrollAttempt => "unauthorized-unenroll-attempt",
+            Self::PolicyBundleTampered => "policy-bundle-tampered",
+        };
+        f.write_str(label)
+    }
+}
+
+/// Audit event recorded when a tamper or failed unenrollment attempt occurs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TamperEvent {
+    /// Unique event identifier.
+    pub id: Uuid,
+    /// Category of tamper event.
+    pub kind: TamperEventKind,
+    /// Human-readable description of the attempt.
+    pub detail: String,
+    /// Timestamp when the event occurred.
+    pub occurred_at: DateTime<Utc>,
+}
+
+/// Request to issue a time-bound, single-use unenrollment token for a device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnenrollTokenIssueRequest {
+    /// Optional lifetime in seconds (defaults to 300s, clamped to 30..=3600s).
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Server-issued, time-bound unenrollment token returned to an administrator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnenrollTokenResponse {
+    /// Target device identifier.
+    pub device_id: DeviceId,
+    /// Single-use unenrollment token.
+    pub token: String,
+    /// Expiration timestamp after which the token is rejected.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Request sent by `mdm-serviced` to `mdm-api` to verify and consume an unenrollment token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnenrollVerifyRequest {
+    /// Time-bound single-use unenrollment token presented by the local CLI/operator.
+    pub token: String,
+}
+
+/// Response returned by `mdm-api` when unenrollment succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnenrollVerifyResponse {
+    /// Device identifier that was unenrolled.
+    pub device_id: DeviceId,
+    /// Updated enrollment state (`EnrollmentState::Revoked`).
+    pub enrollment: EnrollmentState,
+    /// Timestamp when unenrollment was recorded.
+    pub unenrolled_at: DateTime<Utc>,
 }
 
 /// RFC 9457 Problem Details payload for structured HTTP API errors.
@@ -445,6 +527,7 @@ mod tests {
                 facts: BTreeMap::from([("arch".to_owned(), "x86_64".to_owned())]),
                 policy_statuses: Vec::new(),
                 applied_policy_sequence: Some(1),
+                tamper_events: Vec::new(),
             },
         };
 
