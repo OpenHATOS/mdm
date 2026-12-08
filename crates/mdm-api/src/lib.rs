@@ -3467,31 +3467,42 @@ mod tests {
                     references: Vec::new(),
                 },
             );
-            for name in [
-                "updates.reboot_pending",
-                "packages.repo_signatures",
-                "flatpak.remotes_allowed",
-                "firmware.updates_pending",
-                "firmware.hsi_level",
-            ] {
-                let id = mdm_core::CheckId::parse(name).expect("id");
-                guard.checks.catalog.insert(
-                    id.clone(),
-                    mdm_core::CheckDefinition {
-                        id,
-                        title: name.to_owned(),
-                        description: name.to_owned(),
-                        area: "test".to_owned(),
-                        severity: mdm_core::Severity::Medium,
-                        default_mode: mdm_core::CheckMode::Report,
-                        remediation_kind: mdm_core::RemediationKind::Manual,
-                        remediation_hint: "fix".to_owned(),
-                        requires_confirmation: false,
-                        reboot_required: false,
-                        params: Vec::new(),
-                        references: Vec::new(),
-                    },
-                );
+            for pack in mdm_core::builtin_check_packs() {
+                for entry in pack.pack.entries {
+                    if guard.checks.catalog.contains_key(&entry.check_id) {
+                        continue;
+                    }
+                    let id = entry.check_id;
+                    guard.checks.catalog.insert(
+                        id.clone(),
+                        mdm_core::CheckDefinition {
+                            title: id.as_str().to_owned(),
+                            description: id.as_str().to_owned(),
+                            area: id.area().to_owned(),
+                            id,
+                            severity: mdm_core::Severity::Medium,
+                            default_mode: mdm_core::CheckMode::Report,
+                            remediation_kind: mdm_core::RemediationKind::Manual,
+                            remediation_hint: "fix".to_owned(),
+                            requires_confirmation: false,
+                            reboot_required: false,
+                            params: entry
+                                .params
+                                .iter()
+                                .map(|(k, v)| mdm_core::ParamSpec {
+                                    name: k.clone(),
+                                    description: k.clone(),
+                                    kind: v.kind(),
+                                    default: v.clone(),
+                                    min: None,
+                                    max: None,
+                                    allowed_values: Vec::new(),
+                                })
+                                .collect(),
+                            references: Vec::new(),
+                        },
+                    );
+                }
             }
         }
         let app = build_router(state.clone(), &[]);

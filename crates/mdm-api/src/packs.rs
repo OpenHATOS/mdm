@@ -6,8 +6,8 @@ use chrono::Utc;
 use mdm_core::{
     AdminSessionInfo, CheckDefinition, CheckId, CheckMode, CheckOverride, CheckPack,
     ConfirmEnforcementRequest, ConfirmEnforcementResponse, DeviceAssignment,
-    DeviceAssignmentRequest, DeviceId, DeviceSpec, PackEntry, ParamValue, ResolvedCheck,
-    StoredCheckPack, UpsertCheckPackRequest,
+    DeviceAssignmentRequest, DeviceId, DeviceSpec, ParamValue, ResolvedCheck, StoredCheckPack,
+    UpsertCheckPackRequest,
 };
 use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
@@ -33,65 +33,10 @@ impl Default for MemoryPacksState {
     }
 }
 
-/// Returns the starter built-in check packs (`essentials`, `recommended`, `strict`).
+/// Returns the three built-in check packs (`essentials`, `recommended`, `strict`).
 #[must_use]
 pub(crate) fn builtin_packs() -> Vec<StoredCheckPack> {
-    let mk_entry = |id: &str, mode: CheckMode| PackEntry {
-        check_id: CheckId::parse(id).expect("valid builtin check id"),
-        mode,
-        params: BTreeMap::new(),
-    };
-    vec![
-        StoredCheckPack {
-            pack: CheckPack {
-                id: "essentials".to_owned(),
-                name: "Essentials".to_owned(),
-                description: "Safe, invisible baseline protections for home devices.".to_owned(),
-                version: "1.0.0".to_owned(),
-                entries: vec![
-                    mk_entry("updates.security_pending", CheckMode::Report),
-                    mk_entry("updates.reboot_pending", CheckMode::Report),
-                    mk_entry("firmware.updates_pending", CheckMode::Report),
-                ],
-            },
-            builtin: true,
-        },
-        StoredCheckPack {
-            pack: CheckPack {
-                id: "recommended".to_owned(),
-                name: "Recommended".to_owned(),
-                description: "Balanced baseline for small businesses and managed workstations."
-                    .to_owned(),
-                version: "1.0.0".to_owned(),
-                entries: vec![
-                    mk_entry("updates.security_pending", CheckMode::Enforce),
-                    mk_entry("updates.reboot_pending", CheckMode::Report),
-                    mk_entry("packages.repo_signatures", CheckMode::Enforce),
-                    mk_entry("flatpak.remotes_allowed", CheckMode::Report),
-                    mk_entry("firmware.updates_pending", CheckMode::Report),
-                    mk_entry("firmware.hsi_level", CheckMode::Report),
-                ],
-            },
-            builtin: true,
-        },
-        StoredCheckPack {
-            pack: CheckPack {
-                id: "strict".to_owned(),
-                name: "Strict".to_owned(),
-                description: "Hardened baseline derived from DISA STIG/SRG guidance.".to_owned(),
-                version: "1.0.0".to_owned(),
-                entries: vec![
-                    mk_entry("updates.security_pending", CheckMode::Enforce),
-                    mk_entry("updates.reboot_pending", CheckMode::Report),
-                    mk_entry("packages.repo_signatures", CheckMode::Enforce),
-                    mk_entry("flatpak.remotes_allowed", CheckMode::Enforce),
-                    mk_entry("firmware.updates_pending", CheckMode::Report),
-                    mk_entry("firmware.hsi_level", CheckMode::Report),
-                ],
-            },
-            builtin: true,
-        },
-    ]
+    mdm_core::builtin_check_packs()
 }
 
 /// Validates entries/overrides against the catalog and resolves `Vec<ResolvedCheck>`.

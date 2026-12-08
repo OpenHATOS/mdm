@@ -6,8 +6,10 @@
 
 pub mod accounts_provider;
 pub mod auth;
+pub mod backup_provider;
 pub mod browser_provider;
 pub mod checks;
+pub mod crypto_provider;
 pub mod desktop_provider;
 pub mod dns_trust_provider;
 pub mod facts;
@@ -17,6 +19,8 @@ pub mod firmware;
 pub mod flatpak;
 pub mod guardrails;
 pub mod identity;
+pub mod integrity_provider;
+pub mod logging_time_provider;
 pub mod network_provider;
 pub mod package_remediation;
 pub mod posture_provider;
@@ -24,8 +28,11 @@ pub mod providers;
 pub mod reconciler;
 pub mod repo_audit;
 pub mod secrets;
+pub mod ssh_provider;
 pub mod storage;
 pub mod storage_provider;
+pub mod surface_provider;
+pub mod updates_auto_provider;
 pub mod usb_provider;
 
 use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
@@ -266,6 +273,13 @@ impl ServiceState {
         check_engine.register(Arc::new(dns_trust_provider::DnsTrustCheckProvider));
         check_engine.register(Arc::new(browser_provider::BrowserCheckProvider));
         check_engine.register(Arc::new(accounts_provider::AccountsCheckProvider));
+        check_engine.register(Arc::new(updates_auto_provider::AutoUpdatesCheckProvider));
+        check_engine.register(Arc::new(crypto_provider::CryptoCheckProvider));
+        check_engine.register(Arc::new(ssh_provider::SshCheckProvider));
+        check_engine.register(Arc::new(logging_time_provider::LoggingTimeCheckProvider));
+        check_engine.register(Arc::new(surface_provider::SurfaceCheckProvider));
+        check_engine.register(Arc::new(backup_provider::BackupCheckProvider));
+        check_engine.register(Arc::new(integrity_provider::IntegrityCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
@@ -2049,5 +2063,42 @@ mod tests {
         let defs: Vec<CheckDefinition> = serde_json::from_slice(&bytes).expect("catalog json");
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].id.as_str(), "stub.check");
+    }
+
+    #[test]
+    fn builtin_packs_match_registered_catalog_and_validate_params() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let catalog = state.check_engine.catalog();
+        for pack in mdm_core::builtin_check_packs() {
+            for entry in &pack.pack.entries {
+                let def = catalog
+                    .iter()
+                    .find(|d| d.id == entry.check_id)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "pack '{}' references unknown check '{}'",
+                            pack.pack.id, entry.check_id
+                        )
+                    });
+                for (param_name, param_val) in &entry.params {
+                    let spec = def
+                        .params
+                        .iter()
+                        .find(|p| &p.name == param_name)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "pack '{}' check '{}' sets unknown param '{}'",
+                                pack.pack.id, entry.check_id, param_name
+                            )
+                        });
+                    spec.validate(param_val).unwrap_or_else(|e| {
+                        panic!(
+                            "pack '{}' check '{}' param '{}' failed validation: {e}",
+                            pack.pack.id, entry.check_id, param_name
+                        )
+                    });
+                }
+            }
+        }
     }
 }
