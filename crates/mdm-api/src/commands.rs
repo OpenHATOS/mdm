@@ -262,21 +262,17 @@ pub(crate) async fn load_pending_commands(
         }
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            let list = guard
-                .commands
-                .get(&device_id)
-                .map(|cmds| {
-                    cmds.iter()
-                        .filter(|c| {
-                            matches!(
-                                c.lifecycle,
-                                CommandLifecycle::Queued | CommandLifecycle::Delivered
-                            ) && c.payload.expires_at > now
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
+            let list = guard.commands.get(&device_id).map_or_default(|cmds| {
+                cmds.iter()
+                    .filter(|c| {
+                        matches!(
+                            c.lifecycle,
+                            CommandLifecycle::Queued | CommandLifecycle::Delivered
+                        ) && c.payload.expires_at > now
+                    })
+                    .cloned()
+                    .collect()
+            });
             Ok(list)
         }
     }

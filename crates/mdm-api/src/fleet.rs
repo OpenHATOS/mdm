@@ -537,8 +537,7 @@ pub(crate) async fn advance_rollout(
                 .fleet
                 .groups
                 .get(&ring.group_id)
-                .map(|g| g.device_ids.clone())
-                .unwrap_or_default();
+                .map_or_default(|g| g.device_ids.clone());
 
             let mut evaluated = 0_u32;
             let mut failed = 0_u32;
