@@ -6,6 +6,7 @@
 
 pub mod admin_auth;
 mod alerts;
+pub mod backup;
 mod checks_store;
 mod commands;
 mod exceptions;
