@@ -13,13 +13,17 @@ use axum::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use mdm_core::{
-    DeviceId, DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FormFactor,
+    CertRenewRequest, CertRenewResponse, CsrEnrollRequest, CsrEnrollResponse, DeviceCa, DeviceId,
+    DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FormFactor,
     POLICY_BUNDLE_SCHEMA_VERSION, PackageInventory, Platform, PolicyBundlePayload,
-    PolicySigningKey, ProblemDetails, ReconciliationState, SyncRequest, SyncResponse, TamperEvent,
-    TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest, UnenrollTokenResponse,
-    UnenrollVerifyRequest, UnenrollVerifyResponse, generate_random_token, hash_token_hex,
-    validate_hostname,
+    PolicySigningKey, ProblemDetails, ReconciliationState, RevokeDeviceResponse, SyncRequest,
+    SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest,
+    UnenrollTokenResponse, UnenrollVerifyRequest, UnenrollVerifyResponse, generate_random_token,
+    hash_token_hex, validate_hostname, verify_device_csr,
 };
+use rustls::RootCertStore;
+use rustls::server::WebPkiClientVerifier;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
@@ -50,6 +54,8 @@ pub struct ApiConfig {
     pub enrollment_token: Option<String>,
     /// Optional Ed25519 signing key used to sign policy bundles (ephemeral if omitted).
     pub policy_signing_key: Option<Arc<PolicySigningKey>>,
+    /// Optional Ed25519 CA used to issue and verify mTLS device client certificates.
+    pub device_ca: Option<Arc<DeviceCa>>,
 }
 
 impl Default for ApiConfig {
@@ -60,6 +66,7 @@ impl Default for ApiConfig {
             cors_origins: vec!["http://localhost:3000".to_owned()],
             enrollment_token: None,
             policy_signing_key: None,
+            device_ca: None,
         }
     }
 }
@@ -78,11 +85,20 @@ struct StoredUnenrollToken {
     used_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone)]
+struct StoredDeviceCert {
+    device_id: DeviceId,
+    fingerprint_sha256: String,
+    not_after: DateTime<Utc>,
+    revoked_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Default)]
 struct MemoryStore {
     devices: HashMap<DeviceId, StoredDevice>,
     unenroll_tokens: HashMap<String, StoredUnenrollToken>,
     tamper_events: HashMap<DeviceId, Vec<TamperEvent>>,
+    certificates: HashMap<String, StoredDeviceCert>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +113,7 @@ pub struct AppState {
     store: DeviceStore,
     enrollment_token: Option<String>,
     signing_keys: Arc<RwLock<Vec<Arc<PolicySigningKey>>>>,
+    device_ca: Arc<DeviceCa>,
 }
 
 impl Default for AppState {
@@ -118,10 +135,25 @@ impl AppState {
         enrollment_token: Option<String>,
         signing_key: Arc<PolicySigningKey>,
     ) -> Self {
+        Self::in_memory_with_keys(
+            enrollment_token,
+            signing_key,
+            generate_ephemeral_device_ca(),
+        )
+    }
+
+    /// Creates an in-memory [`AppState`] with explicit policy signing key and device CA.
+    #[must_use]
+    pub fn in_memory_with_keys(
+        enrollment_token: Option<String>,
+        signing_key: Arc<PolicySigningKey>,
+        device_ca: Arc<DeviceCa>,
+    ) -> Self {
         Self {
             store: DeviceStore::Memory(Arc::new(RwLock::new(MemoryStore::default()))),
             enrollment_token,
             signing_keys: Arc::new(RwLock::new(vec![signing_key])),
+            device_ca,
         }
     }
 
@@ -134,6 +166,7 @@ impl AppState {
         database_url: &str,
         enrollment_token: Option<String>,
         signing_key: Option<Arc<PolicySigningKey>>,
+        device_ca: Option<Arc<DeviceCa>>,
     ) -> Result<Self, sqlx::Error> {
         let pool = PgPoolOptions::new()
             .max_connections(10)
@@ -145,12 +178,20 @@ impl AppState {
         sqlx::migrate!("./migrations").run(&pool).await?;
 
         let active_key = signing_key.unwrap_or_else(generate_ephemeral_signing_key);
+        let ca = device_ca.unwrap_or_else(generate_ephemeral_device_ca);
 
         Ok(Self {
             store: DeviceStore::Postgres(pool),
             enrollment_token,
             signing_keys: Arc::new(RwLock::new(vec![active_key])),
+            device_ca: ca,
         })
+    }
+
+    /// Returns the active [`DeviceCa`] used for mTLS device certificates.
+    #[must_use]
+    pub fn device_ca(&self) -> &DeviceCa {
+        &self.device_ca
     }
 
     /// Returns all active and historical public policy verification keys.
@@ -175,6 +216,41 @@ fn generate_ephemeral_signing_key() -> Arc<PolicySigningKey> {
         reason = "system CSPRNG failure during key generation is unrecoverable"
     )]
     Arc::new(PolicySigningKey::generate("ephemeral-1").expect("generate ephemeral signing key"))
+}
+
+fn generate_ephemeral_device_ca() -> Arc<DeviceCa> {
+    tracing::warn!("MDM_CA_KEY not configured; generating ephemeral Ed25519 mTLS Device CA");
+    #[expect(
+        clippy::expect_used,
+        reason = "system CSPRNG failure during CA generation is unrecoverable"
+    )]
+    Arc::new(DeviceCa::generate().expect("generate ephemeral device CA"))
+}
+
+/// Builds a pure-Rust `rustls::ServerConfig` requiring client certificates signed by `ca`.
+///
+/// # Errors
+///
+/// Returns an error if PEM parsing or `rustls` configuration fails.
+pub fn build_mtls_server_config(
+    ca: &DeviceCa,
+    server_cert_pem: &str,
+    server_key_pem: &str,
+) -> Result<rustls::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+    let mut roots = RootCertStore::empty();
+    let ca_der = CertificateDer::from(ca.ca_cert_der().to_vec());
+    roots.add(ca_der)?;
+
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(server_cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes())?;
+
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)?;
+    Ok(config)
 }
 
 /// Response wrapper for `GET /api/v1/policy-keys`.
@@ -302,7 +378,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/api/v1/ca.pem", get(get_ca_pem))
         .route("/api/v1/policy-keys", get(get_policy_keys))
+        .route("/api/v1/enroll/csr", post(enroll_csr))
+        .route("/api/v1/enroll/renew", post(renew_cert))
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", get(get_device))
         .route("/api/v1/devices/{id}/packages", get(get_device_packages))
@@ -311,6 +390,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             post(issue_unenroll_token),
         )
         .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
+        .route("/api/v1/devices/{id}/revoke", post(revoke_device))
         .route("/api/v1/devices/{id}/tamper-events", get(get_tamper_events))
         .route("/api/v1/sync", post(sync_device))
         .layer(TimeoutLayer::with_status_code(
@@ -336,6 +416,7 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
             db_url,
             config.enrollment_token.clone(),
             config.policy_signing_key.clone(),
+            config.device_ca.clone(),
         )
         .await?
     } else {
@@ -344,7 +425,11 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
             .policy_signing_key
             .clone()
             .unwrap_or_else(generate_ephemeral_signing_key);
-        AppState::in_memory_with_signing_key(config.enrollment_token.clone(), signing_key)
+        let device_ca = config
+            .device_ca
+            .clone()
+            .unwrap_or_else(generate_ephemeral_device_ca);
+        AppState::in_memory_with_keys(config.enrollment_token.clone(), signing_key, device_ca)
     };
 
     let app = build_router(state, &config.cors_origins);
@@ -374,6 +459,17 @@ async fn readyz(State(state): State<AppState>) -> Result<&'static str, ApiError>
             Ok("ready")
         }
     }
+}
+
+async fn get_ca_pem(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-pem-file"),
+        )],
+        state.device_ca.ca_cert_pem().to_owned(),
+    )
 }
 
 async fn get_policy_keys(State(state): State<AppState>) -> Json<PolicyKeysResponse> {
@@ -540,16 +636,27 @@ async fn sync_device(
     headers: HeaderMap,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
-    if let Some(expected) = &state.enrollment_token {
+    let cert_fingerprint = headers
+        .get("x-client-cert-fingerprint")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(ref fp) = cert_fingerprint {
+        verify_active_client_cert(&state.store, req.device_id, fp).await?;
+    } else if let Some(expected) = &state.enrollment_token {
         let provided = headers
             .get("x-enrollment-token")
             .and_then(|v| v.to_str().ok());
         if provided != Some(expected.as_str()) {
             return Err(ApiError::Unauthorized(
-                "missing or invalid enrollment token".to_owned(),
+                "missing or invalid enrollment token or client certificate".to_owned(),
             ));
         }
     }
+
+    ensure_device_not_revoked(&state.store, req.device_id).await?;
 
     let hostname = validate_hostname(&req.hostname)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?
@@ -1109,6 +1216,273 @@ async fn record_failed_unenroll_pg(
     }
 }
 
+async fn enroll_csr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CsrEnrollRequest>,
+) -> Result<(StatusCode, Json<CsrEnrollResponse>), ApiError> {
+    if let Some(expected) = &state.enrollment_token {
+        let provided = headers
+            .get("x-enrollment-token")
+            .and_then(|v| v.to_str().ok());
+        if provided != Some(expected.as_str()) {
+            return Err(ApiError::Unauthorized(
+                "missing or invalid bootstrap enrollment token".to_owned(),
+            ));
+        }
+    }
+
+    let hostname = validate_hostname(&req.hostname)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .to_owned();
+    let pubkey = verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    ensure_device_not_revoked(&state.store, req.csr.device_id).await?;
+
+    let now = Utc::now();
+    let status = DeviceStatus {
+        os_version: "unknown".to_owned(),
+        compliant: true,
+        last_seen: now,
+        package_summary: mdm_core::PackageSummary::default(),
+        facts: std::collections::BTreeMap::from([(
+            "tpm_backed".to_owned(),
+            req.csr.tpm_backed.to_string(),
+        )]),
+        policy_statuses: Vec::new(),
+        applied_policy_sequence: None,
+        tamper_events: Vec::new(),
+    };
+
+    let (enrollment, _, _) = upsert_synced_device(
+        &state.store,
+        req.csr.device_id,
+        hostname,
+        req.platform,
+        req.form_factor,
+        status,
+        None,
+        now,
+    )
+    .await?;
+
+    let cert = state
+        .device_ca
+        .issue_client_cert(req.csr.device_id, &pubkey, 86_400)
+        .map_err(|_| ApiError::Internal)?;
+    store_device_cert(&state.store, req.csr.device_id, &cert, req.csr.tpm_backed).await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CsrEnrollResponse {
+            enrollment,
+            certificate: cert,
+        }),
+    ))
+}
+
+async fn renew_cert(
+    State(state): State<AppState>,
+    Json(req): Json<CertRenewRequest>,
+) -> Result<Json<CertRenewResponse>, ApiError> {
+    let pubkey = verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    ensure_device_not_revoked(&state.store, req.csr.device_id).await?;
+    verify_active_client_cert(
+        &state.store,
+        req.csr.device_id,
+        req.current_fingerprint_sha256.trim(),
+    )
+    .await?;
+
+    let cert = state
+        .device_ca
+        .issue_client_cert(req.csr.device_id, &pubkey, 86_400)
+        .map_err(|_| ApiError::Internal)?;
+    store_device_cert(&state.store, req.csr.device_id, &cert, req.csr.tpm_backed).await?;
+
+    Ok(Json(CertRenewResponse {
+        enrollment: EnrollmentState::Enrolled,
+        certificate: cert,
+    }))
+}
+
+async fn revoke_device(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<RevokeDeviceResponse>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let now = Utc::now();
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let revoked_json = serialize_enum(&EnrollmentState::Revoked)?;
+            let updated =
+                sqlx::query("UPDATE devices SET enrollment = $1, updated_at = $2 WHERE id = $3")
+                    .bind(&revoked_json)
+                    .bind(now)
+                    .bind(device_id.as_uuid())
+                    .execute(pool)
+                    .await
+                    .map_err(|_| ApiError::Internal)?;
+            if updated.rows_affected() == 0 {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            sqlx::query(
+                "UPDATE device_certificates SET revoked_at = $1 WHERE device_id = $2 AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(device_id.as_uuid())
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let Some(dev) = guard.devices.get_mut(&device_id) else {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            };
+            dev.record.enrollment = EnrollmentState::Revoked;
+            for cert in guard.certificates.values_mut() {
+                if cert.device_id == device_id && cert.revoked_at.is_none() {
+                    cert.revoked_at = Some(now);
+                }
+            }
+        }
+    }
+
+    Ok(Json(RevokeDeviceResponse {
+        device_id,
+        enrollment: EnrollmentState::Revoked,
+        revoked_at: now,
+    }))
+}
+
+async fn store_device_cert(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    cert: &mdm_core::ClientCertBundle,
+    tpm_backed: bool,
+) -> Result<(), ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO device_certificates (serial_hex, device_id, fingerprint_sha256, not_before, not_after, tpm_backed) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(&cert.serial_hex)
+            .bind(device_id.as_uuid())
+            .bind(&cert.fingerprint_sha256)
+            .bind(cert.not_before)
+            .bind(cert.not_after)
+            .bind(tpm_backed)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard.certificates.insert(
+                cert.fingerprint_sha256.clone(),
+                StoredDeviceCert {
+                    device_id,
+                    fingerprint_sha256: cert.fingerprint_sha256.clone(),
+                    not_after: cert.not_after,
+                    revoked_at: None,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_device_not_revoked(
+    store: &DeviceStore,
+    device_id: DeviceId,
+) -> Result<(), ApiError> {
+    let is_revoked = match store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("SELECT enrollment FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            match row {
+                Some(r) => {
+                    let raw: String = r.try_get("enrollment").map_err(|_| ApiError::Internal)?;
+                    let state: EnrollmentState = deserialize_enum(&raw)?;
+                    state == EnrollmentState::Revoked
+                }
+                None => false,
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard
+                .devices
+                .get(&device_id)
+                .is_some_and(|d| d.record.enrollment == EnrollmentState::Revoked)
+        }
+    };
+
+    if is_revoked {
+        return Err(ApiError::Forbidden(format!(
+            "device {device_id} enrollment has been revoked"
+        )));
+    }
+    Ok(())
+}
+
+async fn verify_active_client_cert(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    fingerprint: &str,
+) -> Result<(), ApiError> {
+    let now = Utc::now();
+    match store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT device_id, not_after, revoked_at FROM device_certificates WHERE fingerprint_sha256 = $1",
+            )
+            .bind(fingerprint)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let Some(row) = row else {
+                return Err(ApiError::Unauthorized(
+                    "unrecognized client certificate".to_owned(),
+                ));
+            };
+            let cert_dev: Uuid = row.try_get("device_id").map_err(|_| ApiError::Internal)?;
+            let not_after: DateTime<Utc> =
+                row.try_get("not_after").map_err(|_| ApiError::Internal)?;
+            let revoked_at: Option<DateTime<Utc>> =
+                row.try_get("revoked_at").map_err(|_| ApiError::Internal)?;
+            if cert_dev != device_id.as_uuid() || revoked_at.is_some() || now > not_after {
+                return Err(ApiError::Forbidden(
+                    "client certificate is revoked, expired, or bound to another device".to_owned(),
+                ));
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let Some(cert) = guard.certificates.get(fingerprint) else {
+                return Err(ApiError::Unauthorized(
+                    "unrecognized client certificate".to_owned(),
+                ));
+            };
+            if cert.device_id != device_id
+                || cert.revoked_at.is_some()
+                || now > cert.not_after
+                || cert.fingerprint_sha256 != fingerprint
+            {
+                return Err(ApiError::Forbidden(
+                    "client certificate is revoked, expired, or bound to another device".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_device_id(id: &str) -> Result<DeviceId, ApiError> {
     let uuid = Uuid::parse_str(id)
         .map_err(|_| ApiError::BadRequest(format!("invalid device UUID: {id}")))?;
@@ -1501,8 +1875,8 @@ mod tests {
         assert!(keyring.verify(&bundle, device_id, 0, Utc::now()).is_ok());
     }
 
-    async fn register_test_device(app: &Router, device_id: DeviceId, hostname: &str) {
-        let sync_req = SyncRequest {
+    fn build_test_sync_req(device_id: DeviceId, hostname: &str) -> SyncRequest {
+        SyncRequest {
             device_id,
             hostname: hostname.to_owned(),
             platform: Platform::Fedora,
@@ -1519,7 +1893,11 @@ mod tests {
             },
             packages: None,
             tamper_events: Vec::new(),
-        };
+        }
+    }
+
+    async fn register_test_device(app: &Router, device_id: DeviceId, hostname: &str) {
+        let sync_req = build_test_sync_req(device_id, hostname);
         let resp = app
             .clone()
             .oneshot(
@@ -1646,6 +2024,195 @@ mod tests {
                 .iter()
                 .all(|e| e.kind == TamperEventKind::InvalidUnenrollToken)
         );
+    }
+
+    async fn post_json<T: serde::Serialize>(app: &Router, uri: &str, body: &T) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(body).expect("serialize")))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call router")
+    }
+
+    #[tokio::test]
+    async fn csr_enrollment_rotation_and_revocation_flow() {
+        let app = build_router(AppState::in_memory(Some("bootstrap-tok".to_owned())), &[]);
+        let device_id = DeviceId::new();
+        let identity = mdm_core::DeviceIdentityKey::generate(true).expect("generate key");
+
+        let enroll_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/enroll/csr")
+                    .header("content-type", "application/json")
+                    .header("x-enrollment-token", "bootstrap-tok")
+                    .body(Body::from(
+                        serde_json::to_vec(&CsrEnrollRequest {
+                            hostname: "fedora45-tpm-01".to_owned(),
+                            platform: Platform::Fedora,
+                            form_factor: FormFactor::Desktop,
+                            csr: identity.sign_csr(device_id),
+                        })
+                        .expect("serialize csr"),
+                    ))
+                    .expect("build csr request"),
+            )
+            .await
+            .expect("call enroll/csr");
+        assert_eq!(enroll_resp.status(), StatusCode::CREATED);
+        let enroll_bytes = axum::body::to_bytes(enroll_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read enroll body");
+        let enrolled: CsrEnrollResponse =
+            serde_json::from_slice(&enroll_bytes).expect("parse enroll");
+        assert_eq!(enrolled.enrollment, EnrollmentState::Enrolled);
+
+        // Rotate cert via /api/v1/enroll/renew
+        let new_identity = mdm_core::DeviceIdentityKey::generate(true).expect("generate rotated");
+        let renew_resp = post_json(
+            &app,
+            "/api/v1/enroll/renew",
+            &CertRenewRequest {
+                current_fingerprint_sha256: enrolled.certificate.fingerprint_sha256.clone(),
+                csr: new_identity.sign_csr(device_id),
+            },
+        )
+        .await;
+        assert_eq!(renew_resp.status(), StatusCode::OK);
+        let renew_bytes = axum::body::to_bytes(renew_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read renew body");
+        let renewed: CertRenewResponse = serde_json::from_slice(&renew_bytes).expect("parse renew");
+
+        // Sync with rotated cert fingerprint succeeds
+        let sync_req = build_test_sync_req(device_id, "fedora45-tpm-01");
+        let sync_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .header(
+                        "x-client-cert-fingerprint",
+                        &renewed.certificate.fingerprint_sha256,
+                    )
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize"),
+                    ))
+                    .expect("build sync"),
+            )
+            .await
+            .expect("call sync");
+        assert_eq!(sync_ok.status(), StatusCode::OK);
+
+        // Revoke device -> subsequent sync must fail with 403 Forbidden
+        let revoke_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/revoke"))
+                    .body(Body::empty())
+                    .expect("build revoke"),
+            )
+            .await
+            .expect("call revoke");
+        assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+        let sync_revoked = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .header(
+                        "x-client-cert-fingerprint",
+                        &renewed.certificate.fingerprint_sha256,
+                    )
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize"),
+                    ))
+                    .expect("build sync"),
+            )
+            .await
+            .expect("call sync revoked");
+        assert_eq!(sync_revoked.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn real_rustls_mtls_handshake_accepts_device_ca_client_cert() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let ca = DeviceCa::generate().expect("generate CA");
+        let server_key = mdm_core::DeviceIdentityKey::generate(false).expect("server key");
+        let server_csr = server_key.sign_csr(DeviceId::new());
+        let server_pub = verify_device_csr(&server_csr).expect("server pub");
+        let server_cert_pem = ca
+            .issue_localhost_server_cert(&server_pub)
+            .expect("server cert");
+
+        let server_cfg = build_mtls_server_config(&ca, &server_cert_pem, &server_key.pkcs8_pem())
+            .expect("build mTLS server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let client_key = mdm_core::DeviceIdentityKey::generate(true).expect("client key");
+        let client_id = DeviceId::new();
+        let client_pub = verify_device_csr(&client_key.sign_csr(client_id)).expect("client pub");
+        let client_bundle = ca
+            .issue_client_cert(client_id, &client_pub, 3600)
+            .expect("client cert");
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+            .expect("add root");
+        let client_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(client_bundle.cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse client cert");
+        let client_priv = PrivateKeyDer::from_pem_slice(client_key.pkcs8_pem().as_bytes())
+            .expect("parse client key");
+        let client_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(client_certs, client_priv)
+            .expect("client auth cert");
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut tls = acceptor.accept(tcp).await.expect("tls accept");
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await.expect("read ping");
+            assert_eq!(&buf, b"ping");
+            tls.write_all(b"pong").await.expect("write pong");
+            tls.shutdown().await.expect("shutdown");
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let server_name = rustls_pki_types::ServerName::try_from("localhost").expect("server name");
+        let mut tls = connector
+            .connect(server_name, tcp)
+            .await
+            .expect("tls connect");
+        tls.write_all(b"ping").await.expect("write ping");
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.expect("read pong");
+        assert_eq!(&buf, b"pong");
+        server_task.await.expect("server task");
     }
 
     #[tokio::test]
