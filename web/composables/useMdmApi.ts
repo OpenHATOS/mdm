@@ -18,6 +18,7 @@ import type {
   FlatpakInventory,
   FleetAuditEvent,
   FleetComplianceReport,
+  InsuranceQuestionResult,
   PackageInventory,
   PasskeyAssertionRequest,
   PasskeyChallengeResponse,
@@ -225,6 +226,10 @@ export function useMdmApi() {
     })
   }
 
+  async function getInsuranceQuestionnaire(): Promise<InsuranceQuestionResult[]> {
+    return apiFetch<InsuranceQuestionResult[]>('/api/v1/reports/questionnaire')
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -262,6 +267,7 @@ export function useMdmApi() {
     listAlertChannels,
     createAlertChannel,
     testAlertChannel,
+    getInsuranceQuestionnaire,
     checkHealth,
   }
 }

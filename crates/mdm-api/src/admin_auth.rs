@@ -1228,5 +1228,7 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
             RouteZone::Admin,
         ),
         ("/api/v1/alerts/deliveries", RouteZone::Admin),
+        ("/api/v1/reports/compliance", RouteZone::Admin),
+        ("/api/v1/reports/questionnaire", RouteZone::Admin),
     ]
 }

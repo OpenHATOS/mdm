@@ -12,6 +12,7 @@ mod exceptions;
 mod fleet;
 mod isolation;
 mod packs;
+mod reports;
 
 pub use admin_auth::{OidcConfig, RouteZone, ensure_bootstrap_token, route_classification};
 
@@ -603,6 +604,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             post(alerts::test_channel),
         )
         .route("/api/v1/alerts/deliveries", get(alerts::list_deliveries))
+        .route(
+            "/api/v1/reports/compliance",
+            get(reports::export_compliance_report),
+        )
+        .route(
+            "/api/v1/reports/questionnaire",
+            get(reports::get_insurance_questionnaire),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin_auth::require_admin_session,

@@ -422,3 +422,15 @@ export interface CreateAlertChannelRequest {
   recipient?: string | null
   secret?: string | null
 }
+
+export type InsuranceAnswer = 'yes' | 'partly' | 'no'
+
+export interface InsuranceQuestionResult {
+  question_id: string
+  question: string
+  mapped_checks: string[]
+  answer: InsuranceAnswer
+  passing_devices: number
+  total_devices: number
+  failing_hostnames: string[]
+}

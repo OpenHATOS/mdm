@@ -2,6 +2,7 @@
 import type { AlertChannelKind, CreateAlertChannelRequest, CreateExceptionRequest, CreateRolloutRequest, ExceptionScope, UpsertGroupRequest } from '~/types/mdm'
 
 const {
+  baseUrl,
   listGroups,
   createGroup,
   listRollouts,
@@ -14,6 +15,7 @@ const {
   listAlertChannels,
   createAlertChannel,
   testAlertChannel,
+  getInsuranceQuestionnaire,
   listPacks,
 } = useMdmApi()
 
@@ -22,6 +24,7 @@ const { data: rollouts, refresh: refreshRollouts } = await useAsyncData('fleet-r
 const { data: auditEvents, refresh: refreshAudit } = await useAsyncData('fleet-audit', listAuditEvents)
 const { data: exceptions, refresh: refreshExceptions } = await useAsyncData('fleet-exceptions', listExceptions)
 const { data: alertChannels, refresh: refreshAlerts } = await useAsyncData('fleet-alerts', listAlertChannels)
+const { data: questionnaire } = await useAsyncData('fleet-questionnaire', getInsuranceQuestionnaire)
 const { data: packs } = await useAsyncData('fleet-packs', listPacks)
 
 const alertName = ref('')
@@ -227,6 +230,20 @@ async function onTestAlertChannel(id: string) {
         </li>
       </ul>
       <p v-else>No alert channels configured.</p>
+    </div>
+
+    <div class="card" style="margin-bottom: 1.5rem;">
+      <h2>Compliance Reports &amp; Cyber-Insurance Mapping</h2>
+      <div class="actions" style="margin-bottom: 1rem;">
+        <a :href="`${baseUrl}/api/v1/reports/compliance?format=csv`" target="_blank">Download CSV</a>
+        <a :href="`${baseUrl}/api/v1/reports/compliance?format=pdf`" target="_blank">Download PDF Summary</a>
+      </div>
+      <ul v-if="questionnaire?.length">
+        <li v-for="q in questionnaire" :key="q.question_id">
+          <strong>[{{ q.answer.toUpperCase() }}]</strong> {{ q.question }}
+          ({{ q.passing_devices }}/{{ q.total_devices }} passing)
+        </li>
+      </ul>
     </div>
 
     <div class="card">

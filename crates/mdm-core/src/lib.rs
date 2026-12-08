@@ -14,6 +14,7 @@ pub mod mtls;
 pub mod packages;
 pub mod policy;
 pub mod repo_audit;
+pub mod reports;
 pub mod storage;
 
 pub use alerts::*;
@@ -30,6 +31,7 @@ pub use mtls::*;
 pub use packages::*;
 pub use policy::*;
 pub use repo_audit::*;
+pub use reports::*;
 pub use storage::*;
 
 use chrono::{DateTime, Utc};
