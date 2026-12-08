@@ -7,6 +7,7 @@
 pub mod admin_auth;
 mod checks_store;
 mod commands;
+mod fleet;
 mod isolation;
 mod packs;
 
@@ -128,6 +129,7 @@ struct MemoryStore {
     packs: packs::MemoryPacksState,
     isolation: isolation::MemoryIsolationState,
     commands: HashMap<DeviceId, Vec<mdm_core::SignedRemoteCommand>>,
+    fleet: fleet::MemoryFleetState,
 }
 
 #[derive(Debug, Clone)]
@@ -550,6 +552,27 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/devices/{id}/commands",
             post(commands::enqueue_device_command).get(commands::list_device_commands),
+        )
+        .route(
+            "/api/v1/groups",
+            get(fleet::list_groups).post(fleet::upsert_group),
+        )
+        .route(
+            "/api/v1/groups/{group_id}",
+            axum::routing::delete(fleet::delete_group),
+        )
+        .route(
+            "/api/v1/rollouts",
+            get(fleet::list_rollouts).post(fleet::create_rollout),
+        )
+        .route(
+            "/api/v1/rollouts/{rollout_id}/advance",
+            post(fleet::advance_rollout),
+        )
+        .route("/api/v1/audit", get(fleet::list_audit_events))
+        .route(
+            "/api/v1/audit/sinks",
+            get(fleet::list_audit_sinks).post(fleet::create_audit_sink),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1220,6 +1243,7 @@ async fn sync_device(
         record_tamper_events(&state.store, req.device_id, &incoming_tamper_events).await?;
     }
 
+    let spec = fleet::apply_group_inheritance(&state.store, req.device_id, &spec).await?;
     let bundle = sign_device_bundle(&state, req.device_id, sequence, synced_at, &spec).await?;
     let pending_commands = commands::load_pending_commands(&state.store, req.device_id).await?;
 

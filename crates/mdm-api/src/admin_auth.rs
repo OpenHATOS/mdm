@@ -1212,5 +1212,11 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ),
         ("/api/v1/devices/{id}/recovery-keys/audit", RouteZone::Admin),
         ("/api/v1/devices/{id}/commands", RouteZone::Admin),
+        ("/api/v1/groups", RouteZone::Admin),
+        ("/api/v1/groups/{group_id}", RouteZone::Admin),
+        ("/api/v1/rollouts", RouteZone::Admin),
+        ("/api/v1/rollouts/{rollout_id}/advance", RouteZone::Admin),
+        ("/api/v1/audit", RouteZone::Admin),
+        ("/api/v1/audit/sinks", RouteZone::Admin),
     ]
 }

@@ -76,6 +76,51 @@ fn resolve_checks(
         .collect())
 }
 
+/// Loads a pack by ID from memory or Postgres and resolves its checks with overrides.
+pub(crate) async fn resolve_pack_checks_for_store(
+    store: &DeviceStore,
+    pack_id: &str,
+    overrides: &[CheckOverride],
+) -> Result<Vec<ResolvedCheck>, ApiError> {
+    let (pack, catalog) = match store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let pack = guard
+                .packs
+                .packs
+                .get(pack_id)
+                .map(|p| p.pack.clone())
+                .ok_or_else(|| ApiError::NotFound(format!("check pack {pack_id} not found")))?;
+            (pack, guard.checks.catalog.clone())
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT pack_id, name, version, description, entries FROM check_packs WHERE pack_id = $1",
+            )
+            .bind(pack_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let Some(r) = row else {
+                return Err(ApiError::NotFound(format!(
+                    "check pack {pack_id} not found"
+                )));
+            };
+            let entries: sqlx::types::Json<Vec<mdm_core::PackEntry>> =
+                r.try_get("entries").map_err(|_| ApiError::Internal)?;
+            let pack = CheckPack {
+                id: r.try_get("pack_id").map_err(|_| ApiError::Internal)?,
+                name: r.try_get("name").map_err(|_| ApiError::Internal)?,
+                version: r.try_get("version").map_err(|_| ApiError::Internal)?,
+                description: r.try_get("description").map_err(|_| ApiError::Internal)?,
+                entries: entries.0,
+            };
+            (pack, BTreeMap::new())
+        }
+    };
+    resolve_checks(&pack, overrides, &catalog)
+}
+
 fn validate_check_params(
     check_id: &CheckId,
     params: &BTreeMap<String, ParamValue>,

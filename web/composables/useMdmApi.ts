@@ -2,18 +2,25 @@ import type {
   AdminSessionInfo,
   BootstrapCompleteRequest,
   CheckDefinition,
+  CreateRolloutRequest,
   DeviceAssignment,
   DeviceAssignmentRequest,
   DeviceChecksResponse,
+  DeviceGroup,
   DeviceListResponse,
   DeviceRecord,
+  EnqueueCommandRequest,
   FirmwareInventory,
   FlatpakInventory,
+  FleetAuditEvent,
   FleetComplianceReport,
   PackageInventory,
   PasskeyAssertionRequest,
   PasskeyChallengeResponse,
+  RolloutRing,
+  SignedRemoteCommand,
   StoredCheckPack,
+  UpsertGroupRequest,
 } from '~/types/mdm'
 
 export function useMdmApi() {
@@ -134,6 +141,52 @@ export function useMdmApi() {
     })
   }
 
+  async function listGroups(): Promise<DeviceGroup[]> {
+    return apiFetch<DeviceGroup[]>('/api/v1/groups')
+  }
+
+  async function createGroup(payload: UpsertGroupRequest): Promise<DeviceGroup> {
+    return apiFetch<DeviceGroup>('/api/v1/groups', {
+      method: 'POST',
+      body: payload,
+    })
+  }
+
+  async function listRollouts(): Promise<RolloutRing[]> {
+    return apiFetch<RolloutRing[]>('/api/v1/rollouts')
+  }
+
+  async function createRollout(payload: CreateRolloutRequest): Promise<RolloutRing> {
+    return apiFetch<RolloutRing>('/api/v1/rollouts', {
+      method: 'POST',
+      body: payload,
+    })
+  }
+
+  async function advanceRollout(id: string): Promise<RolloutRing> {
+    return apiFetch<RolloutRing>(`/api/v1/rollouts/${encodeURIComponent(id)}/advance`, {
+      method: 'POST',
+    })
+  }
+
+  async function listAuditEvents(): Promise<FleetAuditEvent[]> {
+    return apiFetch<FleetAuditEvent[]>('/api/v1/audit')
+  }
+
+  async function listDeviceCommands(id: string): Promise<SignedRemoteCommand[]> {
+    return apiFetch<SignedRemoteCommand[]>(`/api/v1/devices/${encodeURIComponent(id)}/commands`)
+  }
+
+  async function enqueueDeviceCommand(
+    id: string,
+    payload: EnqueueCommandRequest,
+  ): Promise<SignedRemoteCommand> {
+    return apiFetch<SignedRemoteCommand>(`/api/v1/devices/${encodeURIComponent(id)}/commands`, {
+      method: 'POST',
+      body: payload,
+    })
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -157,6 +210,14 @@ export function useMdmApi() {
     getFleetCompliance,
     listPacks,
     assignDevicePack,
+    listGroups,
+    createGroup,
+    listRollouts,
+    createRollout,
+    advanceRollout,
+    listAuditEvents,
+    listDeviceCommands,
+    enqueueDeviceCommand,
     checkHealth,
   }
 }

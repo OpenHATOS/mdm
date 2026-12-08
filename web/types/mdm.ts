@@ -287,3 +287,94 @@ export interface DeviceAssignment {
   maintenance_window_utc?: string | null
   updated_at: string
 }
+
+export interface DeviceGroup {
+  group_id: string
+  name: string
+  priority: number
+  tags: string[]
+  spec: Record<string, unknown>
+  pack_id?: string | null
+  pack_version?: number | null
+  check_overrides: CheckOverride[]
+  device_ids: string[]
+  created_at: string
+}
+
+export interface UpsertGroupRequest {
+  name: string
+  priority?: number
+  tags: string[]
+  spec: Record<string, unknown>
+  pack_id?: string | null
+  pack_version?: number | null
+  check_overrides?: CheckOverride[]
+  device_ids: string[]
+}
+
+export type RolloutStage = 'canary' | 'pilot' | 'broad' | 'halted' | 'completed'
+
+export interface RolloutRing {
+  rollout_id: string
+  name: string
+  group_id: string
+  pack_id?: string | null
+  from_pack_version?: number | null
+  to_pack_version?: number | null
+  stage: RolloutStage
+  failure_threshold_percent: number
+  evaluated_count: number
+  failed_count: number
+  updated_at: string
+}
+
+export interface CreateRolloutRequest {
+  name: string
+  group_id: string
+  pack_id?: string | null
+  from_pack_version?: number | null
+  to_pack_version?: number | null
+  failure_threshold_percent: number
+}
+
+export interface FleetAuditEvent {
+  event_id: string
+  device_id?: string | null
+  category: string
+  actor: string
+  summary: string
+  occurred_at: string
+}
+
+export type RemoteCommandKind =
+  | 'lock'
+  | 'reboot'
+  | 'vt_lockdown'
+  | 'cryptographic_wipe'
+  | 'isolate_host'
+  | 'release_isolation'
+  | 'rerun_checks'
+
+export interface SignedRemoteCommand {
+  payload: {
+    command_id: string
+    device_id: string
+    kind: RemoteCommandKind
+    sequence: number
+    issued_at: string
+    expires_at: string
+    wipe_target_device?: string | null
+    issued_by_admin_id?: string | null
+  }
+  lifecycle: 'queued' | 'delivered' | 'running' | 'succeeded' | 'failed' | 'expired'
+  result_message?: string | null
+  updated_at: string
+}
+
+export interface EnqueueCommandRequest {
+  kind: RemoteCommandKind
+  expires_in_secs?: number
+  wipe_confirm_hostname?: string
+  wipe_target_device?: string
+  wipe_passkey_assertion?: PasskeyAssertionRequest
+}

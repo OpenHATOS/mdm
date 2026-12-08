@@ -3,6 +3,9 @@
     <div class="header-row">
       <h1>Managed Fleet</h1>
       <div class="actions">
+        <NuxtLink to="/fleet" class="button-link">
+          Fleet Ops (Groups, Rollouts &amp; Audit)
+        </NuxtLink>
         <label class="toggle">
           <input v-model="securityOnlyFilter" type="checkbox">
           Unapplied security patches only
