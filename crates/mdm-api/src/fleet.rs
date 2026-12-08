@@ -162,7 +162,28 @@ pub(crate) async fn apply_group_inheritance(
         effective_spec.checks = by_id.into_values().collect();
     }
 
+    let excepted_map =
+        crate::exceptions::active_excepted_map_for_device(store, device_id, Utc::now()).await?;
+    for c in &mut effective_spec.checks {
+        if let Some(exp) = excepted_map.get(&c.check_id) {
+            c.excepted_until = Some(*exp);
+        }
+    }
+
     Ok(effective_spec)
+}
+
+/// Returns group IDs that `device_id` belongs to.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if database lookup fails.
+pub(crate) async fn device_group_ids(
+    store: &DeviceStore,
+    device_id: DeviceId,
+) -> Result<Vec<String>, ApiError> {
+    let groups = list_groups_for_device(store, device_id).await?;
+    Ok(groups.into_iter().map(|g| g.group_id).collect())
 }
 
 /// Creates or updates a device group (admin-only).

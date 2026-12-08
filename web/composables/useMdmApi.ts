@@ -2,6 +2,8 @@ import type {
   AdminSessionInfo,
   BootstrapCompleteRequest,
   CheckDefinition,
+  CheckException,
+  CreateExceptionRequest,
   CreateRolloutRequest,
   DeviceAssignment,
   DeviceAssignmentRequest,
@@ -187,6 +189,23 @@ export function useMdmApi() {
     })
   }
 
+  async function listExceptions(): Promise<CheckException[]> {
+    return apiFetch<CheckException[]>('/api/v1/exceptions')
+  }
+
+  async function createException(payload: CreateExceptionRequest): Promise<CheckException> {
+    return apiFetch<CheckException>('/api/v1/exceptions', {
+      method: 'POST',
+      body: payload,
+    })
+  }
+
+  async function deleteException(exceptionId: string): Promise<void> {
+    return apiFetch<void>(`/api/v1/exceptions/${encodeURIComponent(exceptionId)}`, {
+      method: 'DELETE',
+    })
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -218,6 +237,9 @@ export function useMdmApi() {
     listAuditEvents,
     listDeviceCommands,
     enqueueDeviceCommand,
+    listExceptions,
+    createException,
+    deleteException,
     checkHealth,
   }
 }

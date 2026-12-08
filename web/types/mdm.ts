@@ -378,3 +378,24 @@ export interface EnqueueCommandRequest {
   wipe_target_device?: string
   wipe_passkey_assertion?: PasskeyAssertionRequest
 }
+
+export type ExceptionScope = 'fleet' | 'device' | 'group'
+
+export interface CheckException {
+  exception_id: string
+  check_id: string
+  scope_kind: ExceptionScope
+  scope_target_id?: string | null
+  reason: string
+  created_by: string
+  created_at: string
+  expires_at: string
+}
+
+export interface CreateExceptionRequest {
+  check_id: string
+  scope_kind: ExceptionScope
+  scope_target_id?: string | null
+  reason: string
+  expires_at: string
+}

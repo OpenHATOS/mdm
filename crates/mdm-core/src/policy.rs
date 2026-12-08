@@ -682,6 +682,7 @@ mod tests {
             confirmed: false,
             opt_in_fix: false,
             settings_key: None,
+            excepted_until: None,
         });
         bundle.payload_b64 =
             BASE64_STANDARD.encode(serde_json::to_vec(&altered).expect("serialize"));

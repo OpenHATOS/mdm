@@ -2043,6 +2043,7 @@ mod tests {
                 confirmed: false,
                 opt_in_fix: false,
                 settings_key: None,
+                excepted_until: None,
             });
         }
 

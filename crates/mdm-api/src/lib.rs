@@ -7,6 +7,7 @@
 pub mod admin_auth;
 mod checks_store;
 mod commands;
+mod exceptions;
 mod fleet;
 mod isolation;
 mod packs;
@@ -130,6 +131,7 @@ struct MemoryStore {
     isolation: isolation::MemoryIsolationState,
     commands: HashMap<DeviceId, Vec<mdm_core::SignedRemoteCommand>>,
     fleet: fleet::MemoryFleetState,
+    exceptions: exceptions::MemoryExceptionsState,
 }
 
 #[derive(Debug, Clone)]
@@ -573,6 +575,18 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/audit/sinks",
             get(fleet::list_audit_sinks).post(fleet::create_audit_sink),
+        )
+        .route(
+            "/api/v1/exceptions",
+            get(exceptions::list_exceptions).post(exceptions::create_exception),
+        )
+        .route(
+            "/api/v1/exceptions/expiring",
+            get(exceptions::get_expiring_exceptions),
+        )
+        .route(
+            "/api/v1/exceptions/{exception_id}",
+            axum::routing::delete(exceptions::delete_exception),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1214,8 +1228,18 @@ async fn sync_device(
         DeviceStore::Memory(mem) => mem.read().await.checks.catalog.clone(),
         DeviceStore::Postgres(_) => std::collections::BTreeMap::new(),
     };
-    let (computed_state, _) =
-        checks_store::score_device_results(&check_results, &catalog_snapshot, synced_at, synced_at);
+    let excepted_ids: std::collections::BTreeSet<mdm_core::CheckId> =
+        exceptions::active_excepted_map_for_device(&state.store, req.device_id, synced_at)
+            .await?
+            .into_keys()
+            .collect();
+    let (computed_state, _) = checks_store::score_device_results(
+        &check_results,
+        &catalog_snapshot,
+        &excepted_ids,
+        synced_at,
+        synced_at,
+    );
     status.state = computed_state;
     status.compliant = computed_state == mdm_core::DeviceState::Compliant;
     let incoming_tamper_events = req.tamper_events;

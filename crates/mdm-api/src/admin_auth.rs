@@ -1218,5 +1218,8 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ("/api/v1/rollouts/{rollout_id}/advance", RouteZone::Admin),
         ("/api/v1/audit", RouteZone::Admin),
         ("/api/v1/audit/sinks", RouteZone::Admin),
+        ("/api/v1/exceptions", RouteZone::Admin),
+        ("/api/v1/exceptions/expiring", RouteZone::Admin),
+        ("/api/v1/exceptions/{exception_id}", RouteZone::Admin),
     ]
 }

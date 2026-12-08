@@ -366,6 +366,9 @@ pub struct ResolvedCheck {
     /// Version/hash key of the resolved pack + parameters for preview/circuit-breaker reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_key: Option<String>,
+    /// Optional expiration timestamp when this check is covered by an active exception.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excepted_until: Option<DateTime<Utc>>,
 }
 
 /// Outcome of evaluating a single check on an endpoint.

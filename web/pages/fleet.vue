@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { CreateRolloutRequest, UpsertGroupRequest } from '~/types/mdm'
+import type { CreateExceptionRequest, CreateRolloutRequest, ExceptionScope, UpsertGroupRequest } from '~/types/mdm'
 
 const {
   listGroups,
@@ -8,13 +8,23 @@ const {
   createRollout,
   advanceRollout,
   listAuditEvents,
+  listExceptions,
+  createException,
+  deleteException,
   listPacks,
 } = useMdmApi()
 
 const { data: groups, refresh: refreshGroups } = await useAsyncData('fleet-groups', listGroups)
 const { data: rollouts, refresh: refreshRollouts } = await useAsyncData('fleet-rollouts', listRollouts)
 const { data: auditEvents, refresh: refreshAudit } = await useAsyncData('fleet-audit', listAuditEvents)
+const { data: exceptions, refresh: refreshExceptions } = await useAsyncData('fleet-exceptions', listExceptions)
 const { data: packs } = await useAsyncData('fleet-packs', listPacks)
+
+const excCheckId = ref('')
+const excScope = ref<ExceptionScope>('fleet')
+const excTargetId = ref('')
+const excReason = ref('')
+const excDays = ref(30)
 
 const groupName = ref('')
 const groupPack = ref('recommended')
@@ -59,6 +69,29 @@ async function onAdvanceRollout(id: string) {
   await advanceRollout(id)
   statusMessage.value = 'Rollout stage evaluated.'
   await Promise.all([refreshRollouts(), refreshAudit()])
+}
+
+async function onCreateException() {
+  if (!excCheckId.value.trim() || !excReason.value.trim()) return
+  const expiresAt = new Date(Date.now() + excDays.value * 86_400_000).toISOString()
+  const payload: CreateExceptionRequest = {
+    check_id: excCheckId.value.trim(),
+    scope_kind: excScope.value,
+    scope_target_id: excScope.value === 'fleet' ? null : excTargetId.value.trim(),
+    reason: excReason.value.trim(),
+    expires_at: expiresAt,
+  }
+  await createException(payload)
+  excCheckId.value = ''
+  excReason.value = ''
+  statusMessage.value = 'Accepted risk exception created.'
+  await Promise.all([refreshExceptions(), refreshAudit()])
+}
+
+async function onDeleteException(id: string) {
+  await deleteException(id)
+  statusMessage.value = 'Exception removed.'
+  await Promise.all([refreshExceptions(), refreshAudit()])
 }
 </script>
 
@@ -116,6 +149,29 @@ async function onAdvanceRollout(id: string) {
           </button>
         </li>
       </ul>
+    </div>
+
+    <div class="card" style="margin-bottom: 1.5rem;">
+      <h2>Accepted Risks (Check Exceptions)</h2>
+      <form class="inline-form" @submit.prevent="onCreateException">
+        <input v-model="excCheckId" placeholder="Check ID (e.g. boot.secure_boot)" required>
+        <select v-model="excScope">
+          <option value="fleet">Fleet</option>
+          <option value="device">Device</option>
+          <option value="group">Group</option>
+        </select>
+        <input v-if="excScope !== 'fleet'" v-model="excTargetId" placeholder="Device UUID or Group ID" required>
+        <input v-model="excReason" placeholder="Reason for accepting risk" required>
+        <input v-model.number="excDays" type="number" min="1" max="365">
+        <button type="submit">Accept risk…</button>
+      </form>
+      <ul v-if="exceptions?.length">
+        <li v-for="ex in exceptions" :key="ex.exception_id">
+          <code>{{ ex.check_id }}</code> ({{ ex.scope_kind }}) — {{ ex.reason }} (expires {{ ex.expires_at }})
+          <button type="button" @click="onDeleteException(ex.exception_id)">Revoke</button>
+        </li>
+      </ul>
+      <p v-else>No accepted risks recorded.</p>
     </div>
 
     <div class="card">

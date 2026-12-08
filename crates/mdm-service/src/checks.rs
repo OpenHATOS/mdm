@@ -528,6 +528,7 @@ mod tests {
                     confirmed: false,
                     opt_in_fix: false,
                     settings_key: None,
+                    excepted_until: None,
                 }],
                 &ctx,
             )
@@ -548,6 +549,7 @@ mod tests {
                     confirmed: false,
                     opt_in_fix: false,
                     settings_key: Some("v1".to_owned()),
+                    excepted_until: None,
                 }],
                 &ctx,
             )
@@ -570,6 +572,7 @@ mod tests {
                     confirmed: true,
                     opt_in_fix: false,
                     settings_key: Some("v1".to_owned()),
+                    excepted_until: None,
                 }],
                 &ctx,
             )
@@ -600,6 +603,7 @@ mod tests {
                         confirmed: false,
                         opt_in_fix: false,
                         settings_key: None,
+                        excepted_until: None,
                     },
                     ResolvedCheck {
                         check_id: CheckId::parse("unknown.rule").expect("id"),
@@ -609,6 +613,7 @@ mod tests {
                         confirmed: false,
                         opt_in_fix: false,
                         settings_key: None,
+                        excepted_until: None,
                     },
                 ],
                 &ctx,
@@ -633,6 +638,7 @@ mod tests {
                     confirmed: false,
                     opt_in_fix: false,
                     settings_key: None,
+                    excepted_until: None,
                 }],
                 &ctx,
             )

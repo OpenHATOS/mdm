@@ -137,6 +137,7 @@ pub(crate) async fn persist_check_results(
 pub(crate) fn score_device_results(
     results: &[CheckResult],
     catalog: &BTreeMap<CheckId, CheckDefinition>,
+    excepted_ids: &BTreeSet<CheckId>,
     last_seen: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> (DeviceState, u8) {
@@ -147,7 +148,7 @@ pub(crate) fn score_device_results(
     compute_device_compliance(
         results,
         &severities,
-        &BTreeSet::new(),
+        excepted_ids,
         last_seen,
         now,
         DEFAULT_STALE_DEVICE_DAYS,
@@ -168,6 +169,10 @@ pub(crate) async fn list_check_catalog(
 }
 
 /// `GET /api/v1/devices/{id}/checks` — returns latest check results, computed state, and score.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Handles both memory and Postgres check retrieval with active exception evaluation"
+)]
 pub(crate) async fn get_device_checks(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
@@ -176,6 +181,11 @@ pub(crate) async fn get_device_checks(
         .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
     let device_id = DeviceId::from_uuid(uuid);
     let now = Utc::now();
+
+    let excepted_map =
+        crate::exceptions::active_excepted_map_for_device(&state.store, device_id, now).await?;
+    let excepted_ids: BTreeSet<CheckId> = excepted_map.keys().cloned().collect();
+    let excepted_checks: Vec<CheckId> = excepted_ids.iter().cloned().collect();
 
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -199,6 +209,7 @@ pub(crate) async fn get_device_checks(
             let (dev_state, score) = score_device_results(
                 effective,
                 &guard.checks.catalog,
+                &excepted_ids,
                 rec.record.status.last_seen,
                 now,
             );
@@ -207,7 +218,7 @@ pub(crate) async fn get_device_checks(
                 state: dev_state,
                 score,
                 results: effective.clone(),
-                excepted_checks: Vec::new(),
+                excepted_checks,
             }))
         }
         DeviceStore::Postgres(pool) => {
@@ -259,13 +270,13 @@ pub(crate) async fn get_device_checks(
                 });
             }
             let (dev_state, score) =
-                score_device_results(&results, &BTreeMap::new(), last_seen, now);
+                score_device_results(&results, &BTreeMap::new(), &excepted_ids, last_seen, now);
             Ok(Json(DeviceChecksResponse {
                 device_id,
                 state: dev_state,
                 score,
                 results,
-                excepted_checks: Vec::new(),
+                excepted_checks,
             }))
         }
     }
@@ -349,9 +360,27 @@ pub(crate) async fn get_fleet_compliance(
                 } else {
                     &latest
                 };
+                let all_exceptions: Vec<mdm_core::CheckException> =
+                    guard.exceptions.exceptions.values().cloned().collect();
+                let group_ids: Vec<String> = guard
+                    .fleet
+                    .groups
+                    .values()
+                    .filter(|g| g.device_ids.contains(&rec.record.id))
+                    .map(|g| g.group_id.clone())
+                    .collect();
+                let excepted_ids: BTreeSet<CheckId> = mdm_core::resolve_excepted_checks_for_device(
+                    &all_exceptions,
+                    rec.record.id,
+                    &group_ids,
+                    now,
+                )
+                .into_keys()
+                .collect();
                 let (dev_state, score) = score_device_results(
                     effective,
                     &guard.checks.catalog,
+                    &excepted_ids,
                     rec.record.status.last_seen,
                     now,
                 );
