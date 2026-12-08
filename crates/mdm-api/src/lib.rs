@@ -14,12 +14,15 @@ use axum::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use mdm_core::{
     CertRenewRequest, CertRenewResponse, CsrEnrollRequest, CsrEnrollResponse, DeviceCa, DeviceId,
-    DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FirmwareInventory, FlatpakInventory,
+    DeviceRecord, DeviceSpec, DeviceStatus, EncryptionBackend, EnrollmentState,
+    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, FirmwareInventory, FlatpakInventory,
     FormFactor, POLICY_BUNDLE_SCHEMA_VERSION, PackageInventory, Platform, PolicyBundlePayload,
-    PolicySigningKey, ProblemDetails, ReconciliationState, RevokeDeviceResponse, SyncRequest,
+    PolicySigningKey, ProblemDetails, ReconciliationState, RecoveryKeyAuditEvent,
+    RevealRecoveryKeyRequest, RevealRecoveryKeyResponse, RevokeDeviceResponse, SyncRequest,
     SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest,
-    UnenrollTokenResponse, UnenrollVerifyRequest, UnenrollVerifyResponse, generate_random_token,
-    hash_token_hex, validate_hostname, verify_device_csr,
+    UnenrollTokenResponse, UnenrollVerifyRequest, UnenrollVerifyResponse,
+    generate_escrow_master_key, generate_random_token, hash_token_hex, open_recovery_key,
+    seal_recovery_key, validate_hostname, verify_device_csr,
 };
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
@@ -95,12 +98,22 @@ struct StoredDeviceCert {
     revoked_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone)]
+struct StoredRecoveryEscrow {
+    device_id: DeviceId,
+    key_id: String,
+    volume_path: String,
+    sealed_key: String,
+}
+
 #[derive(Debug, Default)]
 struct MemoryStore {
     devices: HashMap<DeviceId, StoredDevice>,
     unenroll_tokens: HashMap<String, StoredUnenrollToken>,
     tamper_events: HashMap<DeviceId, Vec<TamperEvent>>,
     certificates: HashMap<String, StoredDeviceCert>,
+    recovery_key_escrows: HashMap<String, StoredRecoveryEscrow>,
+    recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +129,7 @@ pub struct AppState {
     enrollment_token: Option<String>,
     signing_keys: Arc<RwLock<Vec<Arc<PolicySigningKey>>>>,
     device_ca: Arc<DeviceCa>,
+    escrow_master_key: [u8; 32],
 }
 
 impl Default for AppState {
@@ -156,6 +170,7 @@ impl AppState {
             enrollment_token,
             signing_keys: Arc::new(RwLock::new(vec![signing_key])),
             device_ca,
+            escrow_master_key: load_escrow_master_key(),
         }
     }
 
@@ -187,6 +202,7 @@ impl AppState {
             enrollment_token,
             signing_keys: Arc::new(RwLock::new(vec![active_key])),
             device_ca: ca,
+            escrow_master_key: load_escrow_master_key(),
         })
     }
 
@@ -389,6 +405,18 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/devices/{id}/packages", get(get_device_packages))
         .route("/api/v1/devices/{id}/flatpaks", get(get_device_flatpaks))
         .route("/api/v1/devices/{id}/firmware", get(get_device_firmware))
+        .route(
+            "/api/v1/devices/{id}/recovery-keys",
+            post(escrow_recovery_key),
+        )
+        .route(
+            "/api/v1/devices/{id}/recovery-keys/{escrow_id}/reveal",
+            post(reveal_recovery_key),
+        )
+        .route(
+            "/api/v1/devices/{id}/recovery-keys/audit",
+            get(get_recovery_key_audit),
+        )
         .route(
             "/api/v1/devices/{id}/unenroll-token",
             post(issue_unenroll_token),
@@ -717,6 +745,266 @@ async fn get_device_firmware(
     Ok(Json(firmware_opt.unwrap_or_else(|| {
         FirmwareInventory::from_parts(Utc::now(), None, Vec::new())
     })))
+}
+
+fn load_escrow_master_key() -> [u8; 32] {
+    if let Ok(raw) = std::env::var("MDM_ESCROW_MASTER_KEY") {
+        let trimmed = raw.trim();
+        if trimmed.len() == 64 {
+            let mut key = [0_u8; 32];
+            let mut valid = true;
+            for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+                if let Ok(s) = std::str::from_utf8(chunk)
+                    && let Ok(byte) = u8::from_str_radix(s, 16)
+                {
+                    key[idx] = byte;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                return key;
+            }
+        }
+    }
+    generate_escrow_master_key()
+}
+
+fn backend_as_str(backend: EncryptionBackend) -> &'static str {
+    match backend {
+        EncryptionBackend::Luks2 => "luks2",
+        EncryptionBackend::Stratis => "stratis",
+        EncryptionBackend::Unencrypted => "unencrypted",
+        EncryptionBackend::Unknown => "unknown",
+    }
+}
+
+async fn escrow_recovery_key(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<EscrowRecoveryKeyRequest>,
+) -> Result<(StatusCode, Json<EscrowRecoveryKeyResponse>), ApiError> {
+    let device_id = parse_device_id(&id)?;
+    if req.key_id.trim().is_empty()
+        || req.volume_path.trim().is_empty()
+        || req.recovery_key.trim().is_empty()
+    {
+        return Err(ApiError::BadRequest(
+            "key_id, volume_path, and recovery_key must be non-empty".to_owned(),
+        ));
+    }
+
+    let escrow_id = uuid::Uuid::new_v4().to_string();
+    let created_at = Utc::now();
+    let aad = format!("{device_id}:{}", req.volume_path);
+    let sealed = seal_recovery_key(&state.escrow_master_key, aad.as_bytes(), &req.recovery_key)
+        .map_err(|err| {
+            tracing::error!(%err, "failed to seal recovery key");
+            ApiError::Internal
+        })?;
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let exists: Option<uuid::Uuid> =
+                sqlx::query_scalar("SELECT id FROM devices WHERE id = $1")
+                    .bind(device_id.as_uuid())
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(%err, "failed to verify device existence");
+                        ApiError::Internal
+                    })?;
+            if exists.is_none() {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            sqlx::query(
+                "INSERT INTO recovery_key_escrows (escrow_id, device_id, key_id, volume_path, backend, sealed_key, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(&escrow_id)
+            .bind(device_id.as_uuid())
+            .bind(&req.key_id)
+            .bind(&req.volume_path)
+            .bind(backend_as_str(req.backend))
+            .bind(&sealed)
+            .bind(created_at)
+            .execute(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to persist escrowed recovery key");
+                ApiError::Internal
+            })?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            guard.recovery_key_escrows.insert(
+                escrow_id.clone(),
+                StoredRecoveryEscrow {
+                    device_id,
+                    key_id: req.key_id.clone(),
+                    volume_path: req.volume_path.clone(),
+                    sealed_key: sealed,
+                },
+            );
+        }
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(EscrowRecoveryKeyResponse {
+            escrow_id,
+            device_id,
+            key_id: req.key_id,
+            volume_path: req.volume_path,
+            backend: req.backend,
+            created_at,
+        }),
+    ))
+}
+
+async fn reveal_recovery_key(
+    State(state): State<AppState>,
+    Path((id, escrow_id)): Path<(String, String)>,
+    Json(req): Json<RevealRecoveryKeyRequest>,
+) -> Result<Json<RevealRecoveryKeyResponse>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    if req.actor.trim().is_empty() || req.reason.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "actor and reason are required to reveal a recovery key".to_owned(),
+        ));
+    }
+
+    let revealed_at = Utc::now();
+    let event_id = uuid::Uuid::new_v4().to_string();
+
+    let (key_id, volume_path, sealed_key) = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT key_id, volume_path, backend, sealed_key FROM recovery_key_escrows WHERE escrow_id = $1 AND device_id = $2",
+            )
+            .bind(&escrow_id)
+            .bind(device_id.as_uuid())
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to query escrowed recovery key");
+                ApiError::Internal
+            })?;
+            let Some(row) = row else {
+                return Err(ApiError::NotFound(format!(
+                    "recovery key escrow {escrow_id} not found"
+                )));
+            };
+            let key_id: String = row.try_get("key_id").map_err(|_| ApiError::Internal)?;
+            let volume_path: String = row.try_get("volume_path").map_err(|_| ApiError::Internal)?;
+            let sealed_key: String = row.try_get("sealed_key").map_err(|_| ApiError::Internal)?;
+
+            sqlx::query(
+                "INSERT INTO recovery_key_audit (event_id, escrow_id, device_id, actor, reason, revealed_at) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(&event_id)
+            .bind(&escrow_id)
+            .bind(device_id.as_uuid())
+            .bind(&req.actor)
+            .bind(&req.reason)
+            .bind(revealed_at)
+            .execute(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to record recovery key reveal audit event");
+                ApiError::Internal
+            })?;
+
+            (key_id, volume_path, sealed_key)
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let stored = guard
+                .recovery_key_escrows
+                .get(&escrow_id)
+                .filter(|e| e.device_id == device_id)
+                .ok_or_else(|| {
+                    ApiError::NotFound(format!("recovery key escrow {escrow_id} not found"))
+                })?
+                .clone();
+            guard
+                .recovery_key_audit
+                .entry(device_id)
+                .or_default()
+                .push(RecoveryKeyAuditEvent {
+                    event_id,
+                    escrow_id: escrow_id.clone(),
+                    device_id,
+                    actor: req.actor,
+                    reason: req.reason,
+                    revealed_at,
+                });
+            (stored.key_id, stored.volume_path, stored.sealed_key)
+        }
+    };
+
+    let aad = format!("{device_id}:{volume_path}");
+    let recovery_key = open_recovery_key(&state.escrow_master_key, aad.as_bytes(), &sealed_key)
+        .map_err(|err| {
+            tracing::error!(%err, "failed to decrypt escrowed recovery key");
+            ApiError::Internal
+        })?;
+
+    Ok(Json(RevealRecoveryKeyResponse {
+        escrow_id,
+        device_id,
+        key_id,
+        recovery_key,
+        revealed_at,
+    }))
+}
+
+async fn get_recovery_key_audit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<RecoveryKeyAuditEvent>>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let events = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT event_id, escrow_id, actor, reason, revealed_at FROM recovery_key_audit WHERE device_id = $1 ORDER BY revealed_at DESC",
+            )
+            .bind(device_id.as_uuid())
+            .fetch_all(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to fetch recovery key audit events");
+                ApiError::Internal
+            })?;
+            rows.into_iter()
+                .map(|row| -> Result<RecoveryKeyAuditEvent, ApiError> {
+                    Ok(RecoveryKeyAuditEvent {
+                        event_id: row.try_get("event_id").map_err(|_| ApiError::Internal)?,
+                        escrow_id: row.try_get("escrow_id").map_err(|_| ApiError::Internal)?,
+                        device_id,
+                        actor: row.try_get("actor").map_err(|_| ApiError::Internal)?,
+                        reason: row.try_get("reason").map_err(|_| ApiError::Internal)?,
+                        revealed_at: row.try_get("revealed_at").map_err(|_| ApiError::Internal)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            guard
+                .recovery_key_audit
+                .get(&device_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    Ok(Json(events))
 }
 
 async fn sync_device(
@@ -1371,6 +1659,7 @@ async fn enroll_csr(
         repo_audit: None,
         flatpak_summary: None,
         firmware_summary: None,
+        disk_encryption: None,
     };
 
     let (enrollment, _, _) = upsert_synced_device(
@@ -1811,6 +2100,7 @@ mod tests {
                 repo_audit: None,
                 flatpak_summary: None,
                 firmware_summary: None,
+                disk_encryption: None,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -1881,6 +2171,7 @@ mod tests {
                     repo_audit: None,
                     flatpak_summary: None,
                     firmware_summary: None,
+                    disk_encryption: None,
                 },
                 packages: None,
                 tamper_events: Vec::new(),
@@ -1967,6 +2258,7 @@ mod tests {
                 repo_audit: None,
                 flatpak_summary: None,
                 firmware_summary: None,
+                disk_encryption: None,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -2017,6 +2309,7 @@ mod tests {
                 repo_audit: None,
                 flatpak_summary: None,
                 firmware_summary: None,
+                disk_encryption: None,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -2362,5 +2655,98 @@ mod tests {
             resp.headers().get(header::CONTENT_TYPE),
             Some(&HeaderValue::from_static("application/problem+json"))
         );
+    }
+
+    #[tokio::test]
+    async fn recovery_key_escrow_encrypts_and_audits_reveals() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "luks-host").await;
+
+        let secret = "999111-222333-444555-666777";
+        let escrow_req = EscrowRecoveryKeyRequest {
+            key_id: "mdm-recovery-1".to_owned(),
+            volume_path: "/dev/nvme0n1p3".to_owned(),
+            backend: EncryptionBackend::Luks2,
+            recovery_key: secret.to_owned(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/recovery-keys"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&escrow_req).expect("serialize escrow"),
+                    ))
+                    .expect("build escrow request"),
+            )
+            .await
+            .expect("call escrow");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .expect("read escrow body");
+        let escrow_resp: EscrowRecoveryKeyResponse =
+            serde_json::from_slice(&bytes).expect("parse escrow");
+
+        if let DeviceStore::Memory(mem) = &state.store {
+            let guard = mem.read().await;
+            let stored = guard
+                .recovery_key_escrows
+                .get(&escrow_resp.escrow_id)
+                .expect("stored escrow");
+            assert_ne!(stored.sealed_key, secret);
+        }
+
+        let reveal_req = RevealRecoveryKeyRequest {
+            actor: "secops@example.com".to_owned(),
+            reason: "INC-4521 laptop unlock".to_owned(),
+        };
+        let reveal_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/devices/{device_id}/recovery-keys/{}/reveal",
+                        escrow_resp.escrow_id
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&reveal_req).expect("serialize reveal"),
+                    ))
+                    .expect("build reveal request"),
+            )
+            .await
+            .expect("call reveal");
+        assert_eq!(reveal_resp.status(), StatusCode::OK);
+        let reveal_bytes = axum::body::to_bytes(reveal_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read reveal body");
+        let revealed: RevealRecoveryKeyResponse =
+            serde_json::from_slice(&reveal_bytes).expect("parse reveal");
+        assert_eq!(revealed.recovery_key, secret);
+
+        let audit_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/devices/{device_id}/recovery-keys/audit"))
+                    .body(Body::empty())
+                    .expect("build audit request"),
+            )
+            .await
+            .expect("call audit");
+        assert_eq!(audit_resp.status(), StatusCode::OK);
+        let audit_bytes = axum::body::to_bytes(audit_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read audit body");
+        let events: Vec<RecoveryKeyAuditEvent> =
+            serde_json::from_slice(&audit_bytes).expect("parse audit");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor, "secops@example.com");
+        assert_eq!(events[0].reason, "INC-4521 laptop unlock");
     }
 }

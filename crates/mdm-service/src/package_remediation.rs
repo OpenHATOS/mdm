@@ -258,6 +258,7 @@ mod tests {
             ],
             managed_repos: Vec::new(),
             flatpak: None,
+            require_disk_encryption: false,
         };
 
         let exec = MockExecutor {
@@ -305,6 +306,7 @@ mod tests {
             packages: Vec::new(),
             managed_repos: Vec::new(),
             flatpak: None,
+            require_disk_encryption: false,
         };
 
         let exec = MockExecutor::default();

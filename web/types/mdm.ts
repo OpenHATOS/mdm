@@ -113,6 +113,27 @@ export interface FirmwareInventory {
   devices: FirmwareDevice[]
 }
 
+export interface VolumeEncryptionStatus {
+  mount_point: string
+  device_path: string
+  backend: 'luks2' | 'stratis' | 'unencrypted' | 'unknown'
+  encrypted: boolean
+  cipher?: string | null
+  keyslot_count?: number | null
+  tpm2_bound: boolean
+  clevis_bound: boolean
+  stratis_pool?: string | null
+}
+
+export interface DiskEncryptionPosture {
+  root_encrypted: boolean
+  home_encrypted: boolean
+  tpm2_auto_unlock: boolean
+  compliant: boolean
+  volumes: VolumeEncryptionStatus[]
+  notes: string[]
+}
+
 export interface DeviceStatus {
   os_version: string
   compliant: boolean
@@ -122,6 +143,7 @@ export interface DeviceStatus {
   reboot_required?: boolean
   flatpak_summary?: FlatpakSummary | null
   firmware_summary?: FirmwareSummary | null
+  disk_encryption?: DiskEncryptionPosture | null
 }
 
 export interface DeviceRecord {
