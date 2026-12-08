@@ -143,8 +143,7 @@ pub fn collect_local_firmware_inventory() -> FirmwareInventory {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_fwupdmgr_devices_json(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+        .map_or_default(|o| parse_fwupdmgr_devices_json(&String::from_utf8_lossy(&o.stdout)));
 
     let hsi_level = Command::new("fwupdmgr")
         .args(["security", "--json"])

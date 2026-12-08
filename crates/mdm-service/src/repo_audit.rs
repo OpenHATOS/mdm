@@ -185,8 +185,7 @@ pub fn collect_local_repo_audit(allowlist: Option<&BTreeSet<String>>) -> RepoAud
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_gpg_pubkeys(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+        .map_or_default(|o| parse_gpg_pubkeys(&String::from_utf8_lossy(&o.stdout)));
 
     let unsigned_packages = Command::new("rpm")
         .args([
@@ -197,8 +196,7 @@ pub fn collect_local_repo_audit(allowlist: Option<&BTreeSet<String>>) -> RepoAud
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_unsigned_rpms(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+        .map_or_default(|o| parse_unsigned_rpms(&String::from_utf8_lossy(&o.stdout)));
 
     audit_repo_posture(repos, trusted_keys, unsigned_packages, allowlist)
 }

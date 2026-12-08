@@ -4,7 +4,7 @@ Instructions for coding agents working in `OpenHATOS/mdm`.
 
 ## Architecture
 
-- **Rust Edition 2024 / Resolver v3** multi-crate workspace (`MSRV = 1.88`, pinned in `Cargo.toml` and `rust-toolchain.toml`).
+- **Rust Edition 2024 / Resolver v3** multi-crate workspace (MSRV is defined in `Cargo.toml` and verified in CI; `rust-toolchain.toml` tracks `stable`).
 - **Client & shared crates (`MIT OR Apache-2.0`):** `mdm-core`, `mdm-ipc`, `mdm-service` (`mdm-serviced`), `mdm-cli` (`mdm`), `mdm-gui` (Iced).
 - **Server & Web UI (`AGPL-3.0-or-later`):** `mdm-api` (Axum + PostgreSQL via `sqlx`), `web/` (Nuxt 3 static site), `Dockerfile`, `deploy/helm/mdm-api/`.
 - **Data flow:** `mdm` / `mdm-gui` ↔ `mdm-serviced` (localhost IPC) → `mdm-api` (optional remote sync) ← `web/` (static Nuxt UI).

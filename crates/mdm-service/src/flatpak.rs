@@ -186,16 +186,14 @@ pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_flatpak_apps(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+        .map_or_default(|o| parse_flatpak_apps(&String::from_utf8_lossy(&o.stdout)));
 
     let remotes = Command::new("flatpak")
         .args(["remotes", "--show-disabled", "--columns=name,url,options"])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_flatpak_remotes(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+        .map_or_default(|o| parse_flatpak_remotes(&String::from_utf8_lossy(&o.stdout)));
 
     let updates = Command::new("flatpak")
         .args([
@@ -206,8 +204,7 @@ pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_flatpak_updates(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+        .map_or_default(|o| parse_flatpak_updates(&String::from_utf8_lossy(&o.stdout)));
 
     FlatpakInventory::from_parts(Utc::now(), apps, remotes, updates)
 }
