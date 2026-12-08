@@ -453,3 +453,50 @@ export interface EnrollmentCodeView {
   revoked_at?: string | null
   compact_code?: string | null
 }
+
+export type PrivateResourceKind = 'node' | 'subnet_cidr' | 'dns_alias'
+export type RequiredMeshState = 'compliant' | 'at_risk'
+
+export interface MeshNodeConfig {
+  device_id: string
+  ipv4_cgnat: string
+  ipv6_ula?: string | null
+  wireguard_pubkey: string
+  endpoints: string[]
+  advertised_subnets: string[]
+  magic_dns_label: string
+}
+
+export interface PrivateResource {
+  resource_id: string
+  name: string
+  kind: PrivateResourceKind
+  target: string
+  dns_alias?: string | null
+}
+
+export interface PosturePredicate {
+  require_state?: RequiredMeshState | null
+  require_checks: string[]
+  allow_excepted: boolean
+  max_result_age_secs?: number | null
+}
+
+export interface AccessGrant {
+  grant_id: string
+  name: string
+  source_groups: string[]
+  destination_resources: string[]
+  ports: string[]
+  posture: PosturePredicate
+  expires_at?: string | null
+}
+
+export interface MeshCertResponse {
+  cert_id: string
+  device_id: string
+  fqdn: string
+  cert_pem: string
+  ca_pem: string
+  expires_at: string
+}

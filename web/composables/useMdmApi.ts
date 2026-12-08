@@ -1,4 +1,5 @@
 import type {
+  AccessGrant,
   AdminSessionInfo,
   AlertChannelView,
   BootstrapCompleteRequest,
@@ -21,9 +22,12 @@ import type {
   FleetAuditEvent,
   FleetComplianceReport,
   InsuranceQuestionResult,
+  MeshCertResponse,
+  MeshNodeConfig,
   PackageInventory,
   PasskeyAssertionRequest,
   PasskeyChallengeResponse,
+  PrivateResource,
   RolloutRing,
   SignedRemoteCommand,
   StoredCheckPack,
@@ -251,6 +255,55 @@ export function useMdmApi() {
     })
   }
 
+  async function listMeshNodes(): Promise<MeshNodeConfig[]> {
+    return apiFetch<MeshNodeConfig[]>('/api/v1/mesh/nodes')
+  }
+
+  async function approveMeshSubnets(deviceId: string, subnets: string[]): Promise<MeshNodeConfig> {
+    return apiFetch<MeshNodeConfig>(`/api/v1/mesh/nodes/${encodeURIComponent(deviceId)}/approve-routes`, {
+      method: 'POST',
+      body: { subnets },
+    })
+  }
+
+  async function listMeshResources(): Promise<PrivateResource[]> {
+    return apiFetch<PrivateResource[]>('/api/v1/mesh/resources')
+  }
+
+  async function upsertMeshResource(payload: PrivateResource): Promise<PrivateResource> {
+    return apiFetch<PrivateResource>('/api/v1/mesh/resources', {
+      method: 'POST',
+      body: payload,
+    })
+  }
+
+  async function deleteMeshResource(id: string): Promise<void> {
+    return apiFetch<void>(`/api/v1/mesh/resources/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  }
+
+  async function listMeshGrants(): Promise<AccessGrant[]> {
+    return apiFetch<AccessGrant[]>('/api/v1/mesh/grants')
+  }
+
+  async function upsertMeshGrant(payload: AccessGrant): Promise<AccessGrant> {
+    return apiFetch<AccessGrant>('/api/v1/mesh/grants', {
+      method: 'POST',
+      body: payload,
+    })
+  }
+
+  async function deleteMeshGrant(id: string): Promise<void> {
+    return apiFetch<void>(`/api/v1/mesh/grants/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  }
+
+  async function listMeshCerts(): Promise<MeshCertResponse[]> {
+    return apiFetch<MeshCertResponse[]>('/api/v1/mesh/certs')
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -292,6 +345,15 @@ export function useMdmApi() {
     listEnrollmentCodes,
     createEnrollmentCode,
     revokeEnrollmentCode,
+    listMeshNodes,
+    approveMeshSubnets,
+    listMeshResources,
+    upsertMeshResource,
+    deleteMeshResource,
+    listMeshGrants,
+    upsertMeshGrant,
+    deleteMeshGrant,
+    listMeshCerts,
     checkHealth,
   }
 }
