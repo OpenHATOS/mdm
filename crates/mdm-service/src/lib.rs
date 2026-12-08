@@ -223,7 +223,7 @@ impl ServiceState {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
-                state: DeviceState::Unknown,
+                state: DeviceState::Stale,
             },
         };
 
@@ -1956,7 +1956,7 @@ mod tests {
         {
             let guard = state.inner.read().await;
             assert_eq!(guard.device.status.check_results.len(), 1);
-            assert_eq!(guard.device.status.state, DeviceState::Drifted);
+            assert_eq!(guard.device.status.state, DeviceState::AtRisk);
         }
 
         let app = build_router(state);

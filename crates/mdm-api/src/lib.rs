@@ -5,6 +5,7 @@
 //! and processing sync requests from `mdm-serviced`.
 
 pub mod admin_auth;
+mod checks_store;
 
 pub use admin_auth::{OidcConfig, RouteZone, ensure_bootstrap_token, route_classification};
 
@@ -22,12 +23,12 @@ use mdm_core::{
     DeviceRecord, DeviceSpec, DeviceStatus, EncryptionBackend, EnrollmentState,
     EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, FirmwareInventory, FlatpakInventory,
     FormFactor, POLICY_BUNDLE_SCHEMA_VERSION, PackageInventory, Platform, PolicyBundlePayload,
-    PolicySigningKey, ProblemDetails, ReconciliationState, RecoveryKeyAuditEvent,
-    RevealRecoveryKeyRequest, RevealRecoveryKeyResponse, RevokeDeviceResponse, SyncRequest,
-    SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest,
-    UnenrollTokenResponse, UnenrollVerifyRequest, UnenrollVerifyResponse,
-    generate_escrow_master_key, generate_random_token, hash_token_hex, open_recovery_key,
-    seal_recovery_key, validate_hostname, verify_device_csr,
+    PolicySigningKey, ProblemDetails, RecoveryKeyAuditEvent, RevealRecoveryKeyRequest,
+    RevealRecoveryKeyResponse, RevokeDeviceResponse, SyncRequest, SyncResponse, TamperEvent,
+    TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest, UnenrollTokenResponse,
+    UnenrollVerifyRequest, UnenrollVerifyResponse, generate_escrow_master_key,
+    generate_random_token, hash_token_hex, open_recovery_key, seal_recovery_key, validate_hostname,
+    verify_device_csr,
 };
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
@@ -120,6 +121,7 @@ struct MemoryStore {
     recovery_key_escrows: HashMap<String, StoredRecoveryEscrow>,
     recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
     admin_auth: admin_auth::AdminAuthMemory,
+    checks: checks_store::MemoryChecksState,
 }
 
 #[derive(Debug, Clone)]
@@ -396,6 +398,10 @@ impl IntoResponse for ApiError {
 }
 
 /// Builds the Axum [`Router`] with production middleware layers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Composes device, auth, and admin routers with security middleware"
+)]
 pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
     let parsed_origins: Vec<HeaderValue> = cors_origins
         .iter()
@@ -455,8 +461,21 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             post(admin_auth::update_admin_role),
         )
         .route("/api/v1/admin/audit", get(admin_auth::list_admin_audit))
+        .route("/api/v1/checks", get(checks_store::list_check_catalog))
+        .route(
+            "/api/v1/fleet/compliance",
+            get(checks_store::get_fleet_compliance),
+        )
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", get(get_device))
+        .route(
+            "/api/v1/devices/{id}/checks",
+            get(checks_store::get_device_checks),
+        )
+        .route(
+            "/api/v1/devices/{id}/checks/{check}/history",
+            get(checks_store::get_device_check_history),
+        )
         .route("/api/v1/devices/{id}/packages", get(get_device_packages))
         .route("/api/v1/devices/{id}/flatpaks", get(get_device_flatpaks))
         .route("/api/v1/devices/{id}/firmware", get(get_device_firmware))
@@ -1108,25 +1127,20 @@ async fn sync_device(
     if let Some(ref fw) = req.firmware {
         status.firmware_summary = Some(fw.summary.clone());
     }
-    let has_policy_drift = status.policy_statuses.iter().any(|p| {
-        matches!(
-            p.state,
-            ReconciliationState::Drifted | ReconciliationState::Failed
-        )
-    });
-    let has_fw_sec = status
-        .firmware_summary
-        .as_ref()
-        .is_some_and(|f| f.pending_security_updates > 0);
     if let Some(ref inv) = req.packages {
         status.package_summary = inv.summary.clone();
-        status.compliant =
-            inv.summary.security_updates_count == 0 && !has_policy_drift && !has_fw_sec;
-    } else if has_policy_drift || has_fw_sec {
-        status.compliant = false;
     }
 
     let synced_at = Utc::now();
+    let check_results = status.check_results.clone();
+    let catalog_snapshot = match &state.store {
+        DeviceStore::Memory(mem) => mem.read().await.checks.catalog.clone(),
+        DeviceStore::Postgres(_) => std::collections::BTreeMap::new(),
+    };
+    let (computed_state, _) =
+        checks_store::score_device_results(&check_results, &catalog_snapshot, synced_at, synced_at);
+    status.state = computed_state;
+    status.compliant = computed_state == mdm_core::DeviceState::Compliant;
     let incoming_tamper_events = req.tamper_events;
 
     let (enrollment, spec, sequence) = upsert_synced_device(
@@ -1142,6 +1156,11 @@ async fn sync_device(
         synced_at,
     )
     .await?;
+
+    if !check_results.is_empty() {
+        checks_store::persist_check_results(&state.store, req.device_id, &check_results, synced_at)
+            .await?;
+    }
 
     if !incoming_tamper_events.is_empty() {
         record_tamper_events(&state.store, req.device_id, &incoming_tamper_events).await?;
@@ -1724,7 +1743,7 @@ async fn enroll_csr(
         firmware_summary: None,
         disk_encryption: None,
         check_results: Vec::new(),
-        state: mdm_core::DeviceState::Unknown,
+        state: mdm_core::DeviceState::Stale,
     };
 
     let (enrollment, _, _) = upsert_synced_device(
@@ -2088,6 +2107,17 @@ mod tests {
 
         let mut sync_req = build_test_sync_req(device_id, "fedora45-ws-01");
         sync_req.packages = Some(inv);
+        sync_req.status.check_results.push(mdm_core::CheckResult {
+            check_id: mdm_core::CheckId::parse("updates.security_pending").expect("id"),
+            status: mdm_core::CheckStatus::Fail,
+            mode: mdm_core::CheckMode::Report,
+            enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+            summary: "1 security update pending".to_owned(),
+            details: None,
+            remediation_hint: Some("Run dnf5 upgrade --security".to_owned()),
+            evaluated_at: Utc::now(),
+            duration_ms: 2,
+        });
 
         let sync_resp = app
             .clone()
@@ -2171,7 +2201,7 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
-                state: mdm_core::DeviceState::Unknown,
+                state: mdm_core::DeviceState::Stale,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -2244,7 +2274,7 @@ mod tests {
                     firmware_summary: None,
                     disk_encryption: None,
                     check_results: Vec::new(),
-                    state: mdm_core::DeviceState::Unknown,
+                    state: mdm_core::DeviceState::Stale,
                 },
                 packages: None,
                 tamper_events: Vec::new(),
@@ -2333,7 +2363,7 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
-                state: mdm_core::DeviceState::Unknown,
+                state: mdm_core::DeviceState::Stale,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -2386,7 +2416,7 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
-                state: mdm_core::DeviceState::Unknown,
+                state: mdm_core::DeviceState::Stale,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -3200,5 +3230,161 @@ mod tests {
             .expect("call");
         assert_eq!(ok_resp.status(), StatusCode::OK);
         assert!(ok_resp.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn sync_persists_check_results_and_only_appends_history_on_status_change() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Viewer).await;
+        let device_id = DeviceId::new();
+        let check_id = mdm_core::CheckId::parse("disk.luks_enabled").expect("id");
+
+        for status in [
+            mdm_core::CheckStatus::Fail,
+            mdm_core::CheckStatus::Fail,
+            mdm_core::CheckStatus::Pass,
+        ] {
+            let mut sync_req = build_test_sync_req(device_id, "fedora45-checks-01");
+            sync_req.status.check_results = vec![mdm_core::CheckResult {
+                check_id: check_id.clone(),
+                status,
+                mode: mdm_core::CheckMode::Report,
+                enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                summary: format!("status={status:?}"),
+                details: None,
+                remediation_hint: None,
+                evaluated_at: Utc::now(),
+                duration_ms: 1,
+            }];
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sync")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&sync_req).expect("json")))
+                        .expect("req"),
+                )
+                .await
+                .expect("call");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let dev_checks = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/devices/{device_id}/checks"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(dev_checks.status(), StatusCode::OK);
+        let dev_val: mdm_core::DeviceChecksResponse = serde_json::from_slice(
+            &axum::body::to_bytes(dev_checks.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("parse");
+        assert_eq!(dev_val.state, mdm_core::DeviceState::Compliant);
+        assert_eq!(dev_val.score, 100);
+
+        let hist_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/devices/{device_id}/checks/{check_id}/history"
+                    ))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(hist_resp.status(), StatusCode::OK);
+        let history: Vec<mdm_core::CheckHistoryEntry> = serde_json::from_slice(
+            &axum::body::to_bytes(hist_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("history");
+        // 3 syncs with Fail -> Fail -> Pass should produce only 2 history transitions.
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].new_status, mdm_core::CheckStatus::Fail);
+        assert_eq!(history[1].new_status, mdm_core::CheckStatus::Pass);
+    }
+
+    #[tokio::test]
+    async fn fleet_compliance_returns_state_counts_and_top_five_failing_checks() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Viewer).await;
+
+        let checks: Vec<mdm_core::CheckId> = (1..=6)
+            .map(|i| mdm_core::CheckId::parse(&format!("area.rule_{i}")).expect("id"))
+            .collect();
+
+        for d_idx in 0..2 {
+            let device_id = DeviceId::new();
+            let mut sync_req = build_test_sync_req(device_id, &format!("host-{d_idx}"));
+            sync_req.status.check_results = checks
+                .iter()
+                .enumerate()
+                .map(|(c_idx, cid)| mdm_core::CheckResult {
+                    check_id: cid.clone(),
+                    status: if d_idx == 0 || c_idx < 5 {
+                        mdm_core::CheckStatus::Fail
+                    } else {
+                        mdm_core::CheckStatus::Pass
+                    },
+                    mode: mdm_core::CheckMode::Report,
+                    enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                    summary: "check".to_owned(),
+                    details: None,
+                    remediation_hint: None,
+                    evaluated_at: Utc::now(),
+                    duration_ms: 1,
+                })
+                .collect();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sync")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&sync_req).expect("json")))
+                        .expect("req"),
+                )
+                .await
+                .expect("call");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let fleet_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/fleet/compliance")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(fleet_resp.status(), StatusCode::OK);
+        let report: mdm_core::FleetComplianceReport = serde_json::from_slice(
+            &axum::body::to_bytes(fleet_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("report");
+        assert_eq!(report.total_devices, 2);
+        assert_eq!(report.counts_by_state.at_risk, 2);
+        assert_eq!(report.top_failing_checks.len(), 5);
+        assert_eq!(report.top_failing_checks[0].failing_devices, 2);
     }
 }

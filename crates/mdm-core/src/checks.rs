@@ -413,49 +413,204 @@ pub struct CheckResult {
     pub duration_ms: u64,
 }
 
-/// Aggregated compliance state derived from check results and legacy policy posture.
+/// Aggregated compliance state derived from check results (`RFC-0002 § 8`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceState {
-    /// All active checks pass (or are `not_applicable`).
+    /// All active (non-excepted) checks pass or are `not_applicable`.
     Compliant,
-    /// One or more checks in `report` mode failed, or minor drift exists.
-    Drifted,
-    /// One or more checks in `enforce` mode failed.
+    /// Medium/Low failures or persistent (`>24h`) `error`/`unknown` checks exist.
+    AtRisk,
+    /// One or more non-excepted `Critical` or `High` checks failed.
     NonCompliant,
-    /// No check results or unknown check support.
+    /// Device has not checked in within the stale threshold (default 7 days).
     #[default]
-    Unknown,
-    /// One or more checks failed with `error`.
-    Error,
+    Stale,
 }
 
-/// Computes the aggregate [`DeviceState`] from a slice of [`CheckResult`] entries.
+impl DeviceState {
+    /// Canonical lowercase snake-case string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compliant => "compliant",
+            Self::AtRisk => "at_risk",
+            Self::NonCompliant => "non_compliant",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+/// Returns the RFC-0002 § 8 scoring weight for a check [`Severity`].
+#[must_use]
+pub const fn severity_weight(severity: Severity) -> u32 {
+    match severity {
+        Severity::Critical => 10,
+        Severity::High => 5,
+        Severity::Medium => 2,
+        Severity::Low => 1,
+    }
+}
+
+/// Computes local agent [`DeviceState`] from a slice of [`CheckResult`] entries.
 #[must_use]
 pub fn compute_device_state(results: &[CheckResult]) -> DeviceState {
     let active: Vec<&CheckResult> = results
         .iter()
         .filter(|r| r.mode != CheckMode::Off && r.status != CheckStatus::NotApplicable)
         .collect();
-    if active.is_empty() {
-        return DeviceState::Unknown;
-    }
-    if active.iter().any(|r| r.status == CheckStatus::Error) {
-        return DeviceState::Error;
-    }
     if active
         .iter()
         .any(|r| r.status == CheckStatus::Fail && r.mode == CheckMode::Enforce)
     {
         return DeviceState::NonCompliant;
     }
-    if active
-        .iter()
-        .any(|r| r.status == CheckStatus::Fail || r.status == CheckStatus::Unknown)
-    {
-        return DeviceState::Drifted;
+    if active.iter().any(|r| {
+        matches!(
+            r.status,
+            CheckStatus::Fail | CheckStatus::Error | CheckStatus::Unknown
+        )
+    }) {
+        return DeviceState::AtRisk;
     }
     DeviceState::Compliant
+}
+
+/// Computes `(DeviceState, score_0_to_100)` using full RFC-0002 § 8 rules.
+#[must_use]
+pub fn compute_device_compliance(
+    results: &[CheckResult],
+    severities: &BTreeMap<CheckId, Severity>,
+    excepted_ids: &std::collections::BTreeSet<CheckId>,
+    last_seen: DateTime<Utc>,
+    now: DateTime<Utc>,
+    stale_days: i64,
+) -> (DeviceState, u8) {
+    let active: Vec<&CheckResult> = results
+        .iter()
+        .filter(|r| r.mode != CheckMode::Off && r.status != CheckStatus::NotApplicable)
+        .collect();
+
+    let mut total_weight: u32 = 0;
+    let mut passed_weight: u32 = 0;
+    let mut has_crit_high_fail = false;
+    let mut has_at_risk = false;
+
+    for r in &active {
+        let sev = severities
+            .get(&r.check_id)
+            .copied()
+            .unwrap_or(Severity::Medium);
+        let weight = severity_weight(sev);
+        total_weight = total_weight.saturating_add(weight);
+
+        let is_excepted = excepted_ids.contains(&r.check_id);
+        if r.status == CheckStatus::Pass || is_excepted {
+            passed_weight = passed_weight.saturating_add(weight);
+            continue;
+        }
+
+        match r.status {
+            CheckStatus::Fail => match sev {
+                Severity::Critical | Severity::High => has_crit_high_fail = true,
+                Severity::Medium | Severity::Low => has_at_risk = true,
+            },
+            CheckStatus::Error | CheckStatus::Unknown => {
+                if (now - r.evaluated_at) >= chrono::Duration::hours(24) {
+                    has_at_risk = true;
+                }
+            }
+            CheckStatus::Pass | CheckStatus::NotApplicable => {}
+        }
+    }
+
+    let score = passed_weight
+        .saturating_mul(100)
+        .checked_div(total_weight)
+        .map_or(100, |v| u8::try_from(v).unwrap_or(100));
+
+    let state = if (now - last_seen) > chrono::Duration::days(stale_days) {
+        DeviceState::Stale
+    } else if has_crit_high_fail {
+        DeviceState::NonCompliant
+    } else if has_at_risk {
+        DeviceState::AtRisk
+    } else {
+        DeviceState::Compliant
+    };
+
+    (state, score)
+}
+
+/// Append-only status transition record stored in `check_result_changes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckHistoryEntry {
+    /// Target check ID.
+    pub check_id: CheckId,
+    /// Previous status (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status: Option<CheckStatus>,
+    /// New observed status.
+    pub new_status: CheckStatus,
+    /// Summary message recorded at transition time.
+    pub summary: String,
+    /// Transition timestamp (UTC).
+    pub changed_at: DateTime<Utc>,
+}
+
+/// Per-device check compliance summary returned by `GET /api/v1/devices/{id}/checks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceChecksResponse {
+    /// Device ID.
+    pub device_id: crate::DeviceId,
+    /// Computed device state.
+    pub state: DeviceState,
+    /// Weighted compliance score (0–100).
+    pub score: u8,
+    /// Latest check results.
+    pub results: Vec<CheckResult>,
+    /// Check IDs currently covered by active exceptions.
+    #[serde(default)]
+    pub excepted_checks: Vec<CheckId>,
+}
+
+/// Fleet-wide counts by [`DeviceState`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetStateCounts {
+    /// Devices in `compliant` state.
+    pub compliant: usize,
+    /// Devices in `at_risk` state.
+    pub at_risk: usize,
+    /// Devices in `non_compliant` state.
+    pub non_compliant: usize,
+    /// Devices in `stale` state.
+    pub stale: usize,
+}
+
+/// Top failing check summary returned in [`FleetComplianceReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailingCheckCount {
+    /// Check identifier.
+    pub check_id: CheckId,
+    /// Human-readable title from catalog (or check ID if uncatalogued).
+    pub title: String,
+    /// Check severity.
+    pub severity: Severity,
+    /// Number of devices currently failing this check.
+    pub failing_devices: usize,
+}
+
+/// Fleet-level compliance roll-up returned by `GET /api/v1/fleet/compliance`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetComplianceReport {
+    /// Average fleet score (0–100).
+    pub fleet_score: u8,
+    /// Total registered devices.
+    pub total_devices: usize,
+    /// Device counts grouped by [`DeviceState`].
+    pub counts_by_state: FleetStateCounts,
+    /// Top 5 failing checks across the fleet.
+    pub top_failing_checks: Vec<FailingCheckCount>,
 }
 
 #[cfg(test)]
@@ -559,14 +714,14 @@ mod tests {
             duration_ms: 1,
         };
 
-        assert_eq!(compute_device_state(&[]), DeviceState::Unknown);
+        assert_eq!(compute_device_state(&[]), DeviceState::Compliant);
         assert_eq!(
             compute_device_state(&[make(CheckStatus::Pass, CheckMode::Report)]),
             DeviceState::Compliant
         );
         assert_eq!(
             compute_device_state(&[make(CheckStatus::Fail, CheckMode::Report)]),
-            DeviceState::Drifted
+            DeviceState::AtRisk
         );
         assert_eq!(
             compute_device_state(&[
@@ -575,12 +730,90 @@ mod tests {
             ]),
             DeviceState::NonCompliant
         );
+    }
+
+    #[test]
+    fn compute_device_compliance_implements_rfc0002_state_and_scoring() {
+        let now = Utc::now();
+        let id_crit = CheckId::parse("disk.luks").expect("id");
+        let id_med = CheckId::parse("updates.reboot").expect("id");
+        let id_err = CheckId::parse("ssh.hardened").expect("id");
+
+        let severities = BTreeMap::from([
+            (id_crit.clone(), Severity::Critical), // weight 10
+            (id_med.clone(), Severity::Medium),    // weight 2
+            (id_err.clone(), Severity::High),      // weight 5
+        ]);
+        let mut excepted = std::collections::BTreeSet::new();
+
+        let mk = |id: &CheckId, status: CheckStatus, evaluated_at: DateTime<Utc>| CheckResult {
+            check_id: id.clone(),
+            status,
+            mode: CheckMode::Report,
+            enforcement: EnforcementOutcome::NotAttempted,
+            summary: "s".to_owned(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at,
+            duration_ms: 1,
+        };
+
+        // Critical fail -> NonCompliant; score = 2/12 = 16%
+        let results = vec![
+            mk(&id_crit, CheckStatus::Fail, now),
+            mk(&id_med, CheckStatus::Pass, now),
+        ];
         assert_eq!(
-            compute_device_state(&[
-                make(CheckStatus::Fail, CheckMode::Enforce),
-                make(CheckStatus::Error, CheckMode::Report),
-            ]),
-            DeviceState::Error
+            compute_device_compliance(&results, &severities, &excepted, now, now, 7),
+            (DeviceState::NonCompliant, 16)
+        );
+
+        // Excepted critical fail counts as passing -> Compliant, 100%
+        excepted.insert(id_crit.clone());
+        assert_eq!(
+            compute_device_compliance(&results, &severities, &excepted, now, now, 7),
+            (DeviceState::Compliant, 100)
+        );
+
+        // Medium fail -> AtRisk
+        excepted.clear();
+        let med_fail = vec![
+            mk(&id_crit, CheckStatus::Pass, now),
+            mk(&id_med, CheckStatus::Fail, now),
+        ];
+        assert_eq!(
+            compute_device_compliance(&med_fail, &severities, &excepted, now, now, 7),
+            (DeviceState::AtRisk, 83)
+        );
+
+        // Error older than 24h -> AtRisk; <24h -> Compliant
+        let fresh_err = vec![mk(&id_err, CheckStatus::Error, now)];
+        assert_eq!(
+            compute_device_compliance(&fresh_err, &severities, &excepted, now, now, 7).0,
+            DeviceState::Compliant
+        );
+        let old_err = vec![mk(
+            &id_err,
+            CheckStatus::Error,
+            now - chrono::Duration::hours(25),
+        )];
+        assert_eq!(
+            compute_device_compliance(&old_err, &severities, &excepted, now, now, 7).0,
+            DeviceState::AtRisk
+        );
+
+        // Last seen > 7 days ago -> Stale
+        assert_eq!(
+            compute_device_compliance(
+                &[mk(&id_crit, CheckStatus::Pass, now)],
+                &severities,
+                &excepted,
+                now - chrono::Duration::days(8),
+                now,
+                7
+            )
+            .0,
+            DeviceState::Stale
         );
     }
 }

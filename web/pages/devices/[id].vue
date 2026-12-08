@@ -10,6 +10,13 @@
         <div class="title-row">
           <h1>{{ device.hostname }}</h1>
           <span
+            v-if="deviceChecks"
+            class="badge"
+            :class="deviceChecks.state === 'compliant' ? 'badge-ok' : 'sev-important'"
+          >
+            {{ deviceChecks.state }} ({{ deviceChecks.score }}%)
+          </span>
+          <span
             v-if="device.status.package_summary.security_updates_count > 0"
             class="badge"
             :class="`sev-${device.status.package_summary.highest_severity ?? 'unknown'}`"
@@ -36,6 +43,31 @@
           <dt>Last Seen</dt>
           <dd>{{ device.status.last_seen }}</dd>
         </dl>
+      </div>
+
+      <div v-if="failingChecks.length > 0" class="card security-card">
+        <h2>Failing Security Checks ({{ failingChecks.length }})</h2>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Check</th>
+              <th>Status</th>
+              <th>Summary</th>
+              <th>How to Fix</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="chk in failingChecks" :key="chk.check_id">
+              <td>
+                <strong>{{ checkTitle(chk.check_id) }}</strong>
+                <div><small><code>{{ chk.check_id }}</code></small></div>
+              </td>
+              <td>{{ chk.status }} ({{ chk.mode }})</td>
+              <td>{{ chk.summary }}</td>
+              <td>{{ chk.remediation_hint ?? 'See pack documentation.' }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <div
@@ -239,7 +271,14 @@
 <script setup lang="ts">
 const route = useRoute()
 const id = computed(() => String(route.params.id))
-const { getDevice, getDevicePackages, getDeviceFlatpaks, getDeviceFirmware } = useMdmApi()
+const {
+  getDevice,
+  getDevicePackages,
+  getDeviceFlatpaks,
+  getDeviceFirmware,
+  getDeviceChecks,
+  listCheckCatalog,
+} = useMdmApi()
 
 const searchQuery = ref('')
 const viewMode = ref<'updates' | 'security' | 'installed'>('updates')
@@ -263,6 +302,24 @@ const { data: firmware } = await useAsyncData(
   () => `device-firmware-${id.value}`,
   () => getDeviceFirmware(id.value),
 )
+
+const { data: deviceChecks } = await useAsyncData(
+  () => `device-checks-${id.value}`,
+  () => getDeviceChecks(id.value),
+)
+
+const { data: checkCatalog } = await useAsyncData(
+  'check-catalog',
+  () => listCheckCatalog(),
+)
+
+const failingChecks = computed(() =>
+  (deviceChecks.value?.results ?? []).filter(r => r.status !== 'pass' && r.status !== 'not_applicable'),
+)
+
+function checkTitle(checkId: string): string {
+  return checkCatalog.value?.find(c => c.id === checkId)?.title ?? checkId
+}
 
 const filteredUpdates = computed(() => {
   const list = packages.value?.updates ?? []
