@@ -1,0 +1,57 @@
+//! Entry point for `mdm-serviced`.
+
+use mdm_service::{ServiceConfig, serve};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let mut config = ServiceConfig {
+        collect_packages: true,
+        sync_interval_secs: 300,
+        ..ServiceConfig::default()
+    };
+
+    if let Ok(host) = std::fs::read_to_string("/etc/hostname")
+        && !host.trim().is_empty()
+    {
+        host.trim().clone_into(&mut config.hostname);
+    }
+    if let Ok(bind) = std::env::var("MDM_SERVICE_BIND") {
+        config.bind_addr = bind.parse::<SocketAddr>()?;
+    }
+    if let Ok(api_url) = std::env::var("MDM_API_URL")
+        && !api_url.trim().is_empty()
+    {
+        config.api_url = Some(api_url);
+    }
+    if let Ok(token) = std::env::var("MDM_ENROLLMENT_TOKEN")
+        && !token.trim().is_empty()
+    {
+        config.enrollment_token = Some(token);
+    }
+    if let Ok(hostname) = std::env::var("MDM_HOSTNAME")
+        && !hostname.trim().is_empty()
+    {
+        config.hostname = hostname;
+    }
+    if let Ok(path) = std::env::var("MDM_STATE_PATH")
+        && !path.trim().is_empty()
+    {
+        config.state_path = Some(PathBuf::from(path));
+    }
+    if let Ok(secs) = std::env::var("MDM_SYNC_INTERVAL_SECS") {
+        config.sync_interval_secs = secs.parse::<u64>()?;
+    }
+    if let Ok(flag) = std::env::var("MDM_COLLECT_PACKAGES") {
+        config.collect_packages = flag != "0" && !flag.eq_ignore_ascii_case("false");
+    }
+
+    serve(config).await?;
+    Ok(())
+}

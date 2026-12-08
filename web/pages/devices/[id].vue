@@ -1,0 +1,303 @@
+<template>
+  <section>
+    <p><NuxtLink to="/">&larr; Back to Fleet</NuxtLink></p>
+
+    <p v-if="pending">Loading device...</p>
+    <p v-else-if="error" class="error">Failed to load device: {{ error.message }}</p>
+
+    <div v-else-if="device" class="stack">
+      <div class="card">
+        <div class="title-row">
+          <h1>{{ device.hostname }}</h1>
+          <span
+            v-if="device.status.package_summary.security_updates_count > 0"
+            class="badge"
+            :class="`sev-${device.status.package_summary.highest_severity ?? 'unknown'}`"
+          >
+            {{ device.status.package_summary.security_updates_count }} Unapplied Security Patch(es)
+          </span>
+          <span v-else class="badge badge-ok">Compliant / Up to Date</span>
+        </div>
+
+        <dl>
+          <dt>Device ID</dt>
+          <dd><code>{{ device.id }}</code></dd>
+          <dt>OS Version</dt>
+          <dd>{{ device.status.os_version }}</dd>
+          <dt>Platform</dt>
+          <dd>{{ device.platform }} / {{ device.form_factor }}</dd>
+          <dt>Enrollment</dt>
+          <dd>{{ device.enrollment }}</dd>
+          <dt>Packages</dt>
+          <dd>
+            {{ device.status.package_summary.installed_count }} installed,
+            {{ device.status.package_summary.updates_available_count }} updates available
+          </dd>
+          <dt>Last Seen</dt>
+          <dd>{{ device.status.last_seen }}</dd>
+        </dl>
+      </div>
+
+      <div
+        v-if="packages && packages.security_advisories.length > 0"
+        class="card security-card"
+      >
+        <h2>Unapplied Security Patches ({{ packages.security_advisories.length }})</h2>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Severity</th>
+              <th>Advisory ID</th>
+              <th>Title</th>
+              <th>CVEs</th>
+              <th>Affected Packages</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="adv in packages.security_advisories" :key="adv.id">
+              <td>
+                <span class="badge" :class="`sev-${adv.severity}`">{{ adv.severity }}</span>
+              </td>
+              <td><code>{{ adv.id }}</code></td>
+              <td>{{ adv.title }}</td>
+              <td>{{ adv.cves.length ? adv.cves.join(', ') : '—' }}</td>
+              <td><code>{{ adv.packages.join(', ') }}</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-if="packages" class="card">
+        <div class="title-row">
+          <h2>DNF / RPM Packages</h2>
+          <div class="filter-bar">
+            <input
+              v-model="searchQuery"
+              type="search"
+              placeholder="Filter packages or CVEs..."
+              class="search-input"
+            >
+            <select v-model="viewMode" class="mode-select">
+              <option value="updates">Available Updates ({{ packages.updates.length }})</option>
+              <option value="security">Security Updates Only</option>
+              <option value="installed">All Installed ({{ packages.installed.length }})</option>
+            </select>
+          </div>
+        </div>
+
+        <table v-if="viewMode !== 'installed'" class="data-table">
+          <thead>
+            <tr>
+              <th>Package</th>
+              <th>Installed Version</th>
+              <th>Available Version</th>
+              <th>Repository</th>
+              <th>Security Advisory</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="upd in filteredUpdates"
+              :key="`${upd.name}-${upd.arch}`"
+              :class="{ 'row-security': upd.advisory_id !== null }"
+            >
+              <td><code>{{ upd.name }}.{{ upd.arch }}</code></td>
+              <td><code>{{ upd.current_version ?? '—' }}</code></td>
+              <td><code>{{ upd.available_version }}</code></td>
+              <td>{{ upd.repository }}</td>
+              <td>
+                <span
+                  v-if="upd.advisory_id"
+                  class="badge"
+                  :class="`sev-${upd.severity ?? 'unknown'}`"
+                >
+                  {{ upd.advisory_id }} ({{ upd.severity ?? 'unknown' }})
+                </span>
+                <span v-else class="muted">Bugfix / Enhancement</span>
+              </td>
+            </tr>
+            <tr v-if="filteredUpdates.length === 0">
+              <td colspan="5" class="muted">No matching updates.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <table v-else class="data-table">
+          <thead>
+            <tr>
+              <th>Package</th>
+              <th>Version</th>
+              <th>Release</th>
+              <th>Arch</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="pkg in filteredInstalled" :key="`${pkg.name}-${pkg.arch}-${pkg.version}`">
+              <td><code>{{ pkg.name }}</code></td>
+              <td><code>{{ pkg.epoch > 0 ? `${pkg.epoch}:${pkg.version}` : pkg.version }}</code></td>
+              <td><code>{{ pkg.release }}</code></td>
+              <td>{{ pkg.arch }}</td>
+            </tr>
+            <tr v-if="filteredInstalled.length === 0">
+              <td colspan="4" class="muted">No matching installed packages.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</template>
+
+<script setup lang="ts">
+const route = useRoute()
+const id = computed(() => String(route.params.id))
+const { getDevice, getDevicePackages } = useMdmApi()
+
+const searchQuery = ref('')
+const viewMode = ref<'updates' | 'security' | 'installed'>('updates')
+
+const { data: device, pending, error } = await useAsyncData(
+  () => `device-${id.value}`,
+  () => getDevice(id.value),
+)
+
+const { data: packages } = await useAsyncData(
+  () => `device-packages-${id.value}`,
+  () => getDevicePackages(id.value),
+)
+
+const filteredUpdates = computed(() => {
+  const list = packages.value?.updates ?? []
+  const q = searchQuery.value.trim().toLowerCase()
+  return list.filter((u) => {
+    if (viewMode.value === 'security' && !u.advisory_id) return false
+    if (!q) return true
+    return (
+      u.name.toLowerCase().includes(q)
+      || (u.advisory_id?.toLowerCase().includes(q) ?? false)
+    )
+  })
+})
+
+const filteredInstalled = computed(() => {
+  const list = packages.value?.installed ?? []
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return list.slice(0, 200)
+  return list.filter(p => p.name.toLowerCase().includes(q)).slice(0, 200)
+})
+</script>
+
+<style scoped>
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.card {
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  padding: 1.5rem;
+}
+
+.security-card {
+  border-color: #dc2626;
+  background: #fef2f2;
+}
+
+.title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.filter-bar {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.search-input,
+.mode-select {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid #d1d5db;
+  border-radius: 4px;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: 160px 1fr;
+  gap: 0.5rem 1rem;
+}
+
+dt {
+  font-weight: 600;
+  color: #374151;
+}
+
+dd {
+  margin: 0;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: #ffffff;
+}
+
+.data-table th,
+.data-table td {
+  text-align: left;
+  padding: 0.6rem 0.75rem;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.row-security {
+  background: #fff7ed;
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: capitalize;
+}
+
+.badge-ok {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.sev-critical {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.sev-important {
+  background: #ffedd5;
+  color: #9a3412;
+}
+
+.sev-moderate {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.sev-low,
+.sev-unknown {
+  background: #dbeafe;
+  color: #1e40af;
+}
+
+.muted {
+  color: #6b7280;
+}
+
+.error {
+  color: #b91c1c;
+}
+</style>
