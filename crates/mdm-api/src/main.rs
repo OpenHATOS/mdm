@@ -1,7 +1,9 @@
 //! Entry point for `mdm-api`.
 
 use mdm_api::{ApiConfig, serve};
+use mdm_core::PolicySigningKey;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -24,6 +26,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && !token.trim().is_empty()
     {
         config.enrollment_token = Some(token);
+    }
+    if let Ok(raw_key) = std::env::var("MDM_POLICY_SIGNING_KEY")
+        && !raw_key.trim().is_empty()
+    {
+        config.policy_signing_key = Some(Arc::new(PolicySigningKey::parse_env_spec(&raw_key)?));
     }
     if let Ok(origins) = std::env::var("MDM_CORS_ORIGINS") {
         config.cors_origins = origins

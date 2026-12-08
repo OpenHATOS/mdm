@@ -5,6 +5,7 @@
 //! a remote `mdm-api` server when configured.
 
 pub mod fedora_packages;
+pub mod reconciler;
 
 use axum::{
     Json, Router,
@@ -16,9 +17,11 @@ use axum::{
 use chrono::{DateTime, Utc};
 use mdm_core::{
     DeviceId, DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FormFactor,
-    PackageInventory, PackageSummary, Platform, ProblemDetails, SyncRequest, SyncResponse,
+    PackageInventory, PackageSummary, Platform, PolicyKeyRing, ProblemDetails, SignedPolicyBundle,
+    SyncRequest, SyncResponse, TrustedPolicyKey,
 };
 use mdm_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome};
+use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -50,6 +53,10 @@ pub struct ServiceConfig {
     pub collect_packages: bool,
     /// Optional background sync interval in seconds (`0` disables background sync).
     pub sync_interval_secs: u64,
+    /// Trusted Ed25519 public keys used to verify signed policy bundles.
+    pub trusted_policy_keys: Vec<TrustedPolicyKey>,
+    /// Local offline reconciliation timer interval in seconds (`0` disables timer).
+    pub reconcile_interval_secs: u64,
 }
 
 impl Default for ServiceConfig {
@@ -64,6 +71,8 @@ impl Default for ServiceConfig {
             state_path: None,
             collect_packages: false,
             sync_interval_secs: 0,
+            trusted_policy_keys: Vec::new(),
+            reconcile_interval_secs: 0,
         }
     }
 }
@@ -73,6 +82,10 @@ struct PersistedState {
     device_id: DeviceId,
     api_url: Option<String>,
     enrollment_token: Option<String>,
+    #[serde(default)]
+    active_bundle: Option<SignedPolicyBundle>,
+    #[serde(default)]
+    last_policy_sequence: u64,
 }
 
 #[derive(Debug)]
@@ -82,6 +95,8 @@ struct InnerState {
     enrollment_token: Option<String>,
     last_sync: Option<DateTime<Utc>>,
     packages: Option<PackageInventory>,
+    active_bundle: Option<SignedPolicyBundle>,
+    last_policy_sequence: u64,
 }
 
 /// Shared state for the local MDM daemon.
@@ -91,6 +106,8 @@ pub struct ServiceState {
     http: Client,
     state_path: Option<PathBuf>,
     collect_packages: bool,
+    policy_keyring: PolicyKeyRing,
+    reconciler: Arc<ReconciliationEngine>,
 }
 
 impl ServiceState {
@@ -129,6 +146,29 @@ impl ServiceState {
             EnrollmentState::Standalone
         };
 
+        let policy_keyring =
+            PolicyKeyRing::from_keys(&config.trusted_policy_keys).unwrap_or_else(|err| {
+                tracing::warn!(%err, "invalid trusted policy key configuration; starting with empty keyring");
+                PolicyKeyRing::new()
+            });
+
+        let mut initial_spec = DeviceSpec::default();
+        let mut active_bundle = None;
+        let mut last_policy_sequence = persisted.as_ref().map_or(0, |p| p.last_policy_sequence);
+
+        if let Some(bundle) = persisted.as_ref().and_then(|p| p.active_bundle.clone()) {
+            match policy_keyring.verify(&bundle, device_id, 0, Utc::now()) {
+                Ok(payload) => {
+                    initial_spec = payload.spec;
+                    last_policy_sequence = last_policy_sequence.max(payload.sequence);
+                    active_bundle = Some(bundle);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "ignoring cached policy bundle that failed verification");
+                }
+            }
+        }
+
         let os_version = fedora_packages::detect_os_version(env!("CARGO_PKG_VERSION"));
 
         let device = DeviceRecord {
@@ -137,13 +177,15 @@ impl ServiceState {
             platform: config.platform,
             form_factor: config.form_factor,
             enrollment,
-            spec: DeviceSpec::default(),
+            spec: initial_spec,
             status: DeviceStatus {
                 os_version,
                 compliant: true,
                 last_seen: Utc::now(),
                 package_summary: PackageSummary::default(),
                 facts: BTreeMap::from([("agent".to_owned(), "mdm-serviced".to_owned())]),
+                policy_statuses: Vec::new(),
+                applied_policy_sequence: active_bundle.as_ref().map(|_| last_policy_sequence),
             },
         };
 
@@ -154,10 +196,14 @@ impl ServiceState {
                 enrollment_token,
                 last_sync: None,
                 packages: None,
+                active_bundle,
+                last_policy_sequence,
             })),
             http,
             state_path: config.state_path.clone(),
             collect_packages: config.collect_packages,
+            policy_keyring,
+            reconciler: Arc::new(ReconciliationEngine::with_defaults()),
         };
 
         if let Some(path) = &state.state_path {
@@ -165,6 +211,8 @@ impl ServiceState {
                 device_id,
                 api_url: config.api_url.clone(),
                 enrollment_token: config.enrollment_token.clone(),
+                active_bundle: None,
+                last_policy_sequence: 0,
             };
             if !path.exists()
                 && let Err(err) = save_persisted_state(path, &snapshot)
@@ -174,6 +222,36 @@ impl ServiceState {
         }
 
         state
+    }
+
+    /// Evaluates all registered policy reconcilers against the active verified [`DeviceSpec`].
+    pub async fn reconcile_now(&self) -> ReconciliationReport {
+        let (spec, ctx) = {
+            let guard = self.inner.read().await;
+            (
+                guard.device.spec.clone(),
+                ReconcileContext {
+                    os_version: guard.device.status.os_version.clone(),
+                    facts: guard.device.status.facts.clone(),
+                    packages: guard.packages.clone(),
+                    now: Utc::now(),
+                },
+            )
+        };
+
+        let report = self.reconciler.reconcile(&spec, &ctx);
+
+        let mut guard = self.inner.write().await;
+        guard
+            .device
+            .status
+            .policy_statuses
+            .clone_from(&report.statuses);
+        guard.device.status.compliant =
+            report.all_converged && guard.device.status.package_summary.security_updates_count == 0;
+        guard.device.status.last_seen = ctx.now;
+
+        report
     }
 
     /// Refreshes local Fedora package inventory when `collect_packages` is enabled.
@@ -210,6 +288,8 @@ impl ServiceState {
                 device_id: guard.device.id,
                 api_url: guard.api_url.clone(),
                 enrollment_token: guard.enrollment_token.clone(),
+                active_bundle: guard.active_bundle.clone(),
+                last_policy_sequence: guard.last_policy_sequence,
             }
         };
         if let Err(err) = save_persisted_state(path, &snapshot) {
@@ -262,13 +342,27 @@ pub fn build_router(state: ServiceState) -> Router {
 pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     let bind_addr = config.bind_addr;
     let sync_interval = config.sync_interval_secs;
+    let reconcile_interval = config.reconcile_interval_secs;
     let state = ServiceState::new(&config);
 
     // Collect an initial package snapshot in the background so IPC is immediately responsive.
     let init_state = state.clone();
     tokio::spawn(async move {
         init_state.refresh_packages().await;
+        let _ = init_state.reconcile_now().await;
     });
+
+    if reconcile_interval > 0 {
+        let rec_state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(reconcile_interval));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let _ = rec_state.reconcile_now().await;
+            }
+        });
+    }
 
     if sync_interval > 0 {
         let bg_state = state.clone();
@@ -363,13 +457,16 @@ async fn trigger_sync(State(state): State<ServiceState>) -> impl IntoResponse {
 async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     state.refresh_packages().await;
 
-    let (api_url, token, payload) = {
+    let (api_url, token, payload, last_seq) = {
         let mut guard = state.inner.write().await;
         guard.device.status.last_seen = Utc::now();
         let Some(url) = guard.api_url.clone() else {
+            let enrollment = guard.device.enrollment;
+            drop(guard);
+            let _ = state.reconcile_now().await;
             return Ok(SyncOutcome {
                 remote_synced: false,
-                enrollment: guard.device.enrollment,
+                enrollment,
                 message: "No remote API configured; running in standalone mode.".to_owned(),
                 timestamp: Utc::now(),
             });
@@ -383,7 +480,12 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
             status: guard.device.status.clone(),
             packages: guard.packages.clone(),
         };
-        (url, guard.enrollment_token.clone(), payload)
+        (
+            url,
+            guard.enrollment_token.clone(),
+            payload,
+            guard.last_policy_sequence,
+        )
     };
 
     let endpoint = format!("{api_url}/api/v1/sync");
@@ -395,17 +497,8 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
     match request.send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<SyncResponse>().await {
             Ok(sync_resp) => {
-                let mut guard = state.inner.write().await;
-                guard.device.enrollment = sync_resp.enrollment;
-                guard.device.spec = sync_resp.spec;
-                guard.last_sync = Some(sync_resp.synced_at);
-
-                Ok(SyncOutcome {
-                    remote_synced: true,
-                    enrollment: sync_resp.enrollment,
-                    message: "Synced with remote MDM API.".to_owned(),
-                    timestamp: sync_resp.synced_at,
-                })
+                apply_signed_sync_response(state, &endpoint, payload.device_id, last_seq, sync_resp)
+                    .await
             }
             Err(err) => {
                 tracing::error!(%err, "failed to parse sync response from remote API");
@@ -435,6 +528,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
         }
         Err(err) => {
             tracing::warn!(%err, %endpoint, "failed to reach remote MDM API");
+            let _ = state.reconcile_now().await;
             Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 ProblemDetails::new(
@@ -446,6 +540,65 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
             ))
         }
     }
+}
+
+async fn apply_signed_sync_response(
+    state: &ServiceState,
+    endpoint: &str,
+    device_id: DeviceId,
+    last_seq: u64,
+    sync_resp: SyncResponse,
+) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
+    let Some(bundle) = sync_resp.signed_bundle else {
+        tracing::warn!(%endpoint, "remote MDM API returned unsigned sync response");
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            ProblemDetails::new(
+                "https://openhatos.org/problems/unsigned-policy-bundle",
+                "Bad Gateway",
+                StatusCode::BAD_GATEWAY.as_u16(),
+                "Remote MDM API response did not include a signed policy bundle.",
+            ),
+        ));
+    };
+
+    let verified = match state
+        .policy_keyring
+        .verify(&bundle, device_id, last_seq, Utc::now())
+    {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(%err, %endpoint, "rejected invalid or replayed policy bundle");
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                ProblemDetails::new(
+                    "https://openhatos.org/problems/invalid-policy-bundle",
+                    "Bad Gateway",
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    format!("Policy bundle verification failed: {err}"),
+                ),
+            ));
+        }
+    };
+
+    {
+        let mut guard = state.inner.write().await;
+        guard.device.enrollment = sync_resp.enrollment;
+        guard.device.spec = verified.spec;
+        guard.device.status.applied_policy_sequence = Some(verified.sequence);
+        guard.active_bundle = Some(bundle);
+        guard.last_policy_sequence = verified.sequence;
+        guard.last_sync = Some(sync_resp.synced_at);
+    }
+    state.persist_current().await;
+    let _ = state.reconcile_now().await;
+
+    Ok(SyncOutcome {
+        remote_synced: true,
+        enrollment: sync_resp.enrollment,
+        message: "Synced with remote MDM API.".to_owned(),
+        timestamp: sync_resp.synced_at,
+    })
 }
 
 async fn shutdown_signal() {
@@ -544,5 +697,276 @@ mod tests {
             .expect("read body");
         let inv: PackageInventory = serde_json::from_slice(&bytes).expect("parse inventory");
         assert_eq!(inv.summary.installed_count, 0);
+    }
+
+    async fn spawn_mock_sync_server(
+        responses: Vec<SyncResponse>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let queue = Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::from(
+            responses,
+        )));
+        let app = Router::new().route(
+            "/api/v1/sync",
+            post({
+                let queue = Arc::clone(&queue);
+                move || {
+                    let queue = Arc::clone(&queue);
+                    async move {
+                        let next = queue
+                            .lock()
+                            .await
+                            .pop_front()
+                            .expect("mock sync response available");
+                        Json(next)
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn rejects_unsigned_policy_bundle_from_remote_api() {
+        let signing_key = mdm_core::PolicySigningKey::generate("k1").expect("generate key");
+        let (api_url, _server) = spawn_mock_sync_server(vec![SyncResponse {
+            enrollment: EnrollmentState::Enrolled,
+            spec: DeviceSpec::default(),
+            synced_at: Utc::now(),
+            signed_bundle: None,
+        }])
+        .await;
+
+        let state = ServiceState::new(&ServiceConfig {
+            api_url: Some(api_url),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            ..ServiceConfig::default()
+        });
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sync")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call sync");
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    fn sign_test_bundle(
+        signing_key: &mdm_core::PolicySigningKey,
+        device_id: DeviceId,
+        sequence: u64,
+        spec: DeviceSpec,
+    ) -> SignedPolicyBundle {
+        signing_key
+            .sign(&mdm_core::PolicyBundlePayload {
+                version: mdm_core::POLICY_BUNDLE_SCHEMA_VERSION,
+                device_id,
+                sequence,
+                issued_at: Utc::now(),
+                expires_at: None,
+                spec,
+            })
+            .expect("sign test bundle")
+    }
+
+    #[tokio::test]
+    async fn rejects_tampered_and_replayed_bundles_and_preserves_active_spec() {
+        let signing_key = mdm_core::PolicySigningKey::generate("k1").expect("generate key");
+        let temp_dir = std::env::temp_dir().join(format!("mdm-svc-test-{}", DeviceId::new()));
+        let state_path = temp_dir.join("state.json");
+
+        let pre_state = ServiceState::new(&ServiceConfig {
+            state_path: Some(state_path.clone()),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            ..ServiceConfig::default()
+        });
+        let device_id = pre_state.inner.read().await.device.id;
+
+        let valid_spec = DeviceSpec {
+            target_os_version: None,
+            policies: BTreeMap::from([("agent".to_owned(), "mdm-serviced".to_owned())]),
+            packages: Vec::new(),
+        };
+        let valid_bundle = sign_test_bundle(&signing_key, device_id, 2, valid_spec.clone());
+
+        let mut tampered_bundle = valid_bundle.clone();
+        tampered_bundle.signature_b64 = "AAAA".to_owned();
+
+        let replayed_bundle = sign_test_bundle(
+            &signing_key,
+            device_id,
+            1,
+            DeviceSpec {
+                target_os_version: Some("evil-os".to_owned()),
+                policies: BTreeMap::new(),
+                packages: Vec::new(),
+            },
+        );
+
+        let (api_url, _server) = spawn_mock_sync_server(vec![
+            SyncResponse {
+                enrollment: EnrollmentState::Enrolled,
+                spec: valid_spec.clone(),
+                synced_at: Utc::now(),
+                signed_bundle: Some(valid_bundle),
+            },
+            SyncResponse {
+                enrollment: EnrollmentState::Enrolled,
+                spec: DeviceSpec::default(),
+                synced_at: Utc::now(),
+                signed_bundle: Some(tampered_bundle),
+            },
+            SyncResponse {
+                enrollment: EnrollmentState::Enrolled,
+                spec: DeviceSpec::default(),
+                synced_at: Utc::now(),
+                signed_bundle: Some(replayed_bundle),
+            },
+        ])
+        .await;
+
+        let state = ServiceState::new(&ServiceConfig {
+            api_url: Some(api_url),
+            state_path: Some(state_path.clone()),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            ..ServiceConfig::default()
+        });
+        let app = build_router(state.clone());
+
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sync")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("sync 1");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        for _ in 0..2 {
+            let err_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/sync")
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("sync err");
+            assert_eq!(err_resp.status(), StatusCode::BAD_GATEWAY);
+        }
+
+        // Active spec must still be the valid bundle's spec, and reloadable after restart.
+        {
+            let guard = state.inner.read().await;
+            assert_eq!(guard.device.spec, valid_spec);
+            assert_eq!(guard.last_policy_sequence, 2);
+        }
+
+        let reloaded = ServiceState::new(&ServiceConfig {
+            state_path: Some(state_path),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            ..ServiceConfig::default()
+        });
+        assert_eq!(reloaded.inner.read().await.device.spec, valid_spec);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn offline_reconciliation_detects_drift_when_api_unreachable() {
+        let signing_key = mdm_core::PolicySigningKey::generate("k1").expect("generate key");
+        let temp_dir = std::env::temp_dir().join(format!("mdm-svc-offline-{}", DeviceId::new()));
+        let state_path = temp_dir.join("state.json");
+
+        let pre_state = ServiceState::new(&ServiceConfig {
+            state_path: Some(state_path.clone()),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            ..ServiceConfig::default()
+        });
+        let device_id = pre_state.inner.read().await.device.id;
+
+        let drifted_spec = DeviceSpec {
+            target_os_version: None,
+            policies: BTreeMap::from([("firewall".to_owned(), "enabled".to_owned())]),
+            packages: Vec::new(),
+        };
+        let bundle = signing_key
+            .sign(&mdm_core::PolicyBundlePayload {
+                version: mdm_core::POLICY_BUNDLE_SCHEMA_VERSION,
+                device_id,
+                sequence: 1,
+                issued_at: Utc::now(),
+                expires_at: None,
+                spec: drifted_spec.clone(),
+            })
+            .expect("sign bundle");
+
+        let (api_url, server_handle) = spawn_mock_sync_server(vec![SyncResponse {
+            enrollment: EnrollmentState::Enrolled,
+            spec: drifted_spec,
+            synced_at: Utc::now(),
+            signed_bundle: Some(bundle),
+        }])
+        .await;
+
+        let state = ServiceState::new(&ServiceConfig {
+            api_url: Some(api_url),
+            state_path: Some(state_path),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            ..ServiceConfig::default()
+        });
+        let app = build_router(state.clone());
+
+        let sync_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sync")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("sync ok");
+        assert_eq!(sync_ok.status(), StatusCode::OK);
+
+        // Shut down mock API so next sync is offline/unreachable.
+        server_handle.abort();
+
+        let sync_offline = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sync")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("sync offline");
+        assert_eq!(sync_offline.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let guard = state.inner.read().await;
+        assert!(!guard.device.status.compliant);
+        assert_eq!(guard.device.status.policy_statuses.len(), 1);
+        assert!(guard.device.status.policy_statuses[0].drifted);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
