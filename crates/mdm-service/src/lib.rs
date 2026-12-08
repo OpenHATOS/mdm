@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod fedora_packages;
 pub mod identity;
+pub mod package_remediation;
 pub mod reconciler;
 pub mod secrets;
 
@@ -69,6 +70,8 @@ pub struct ServiceConfig {
     pub trusted_policy_keys: Vec<TrustedPolicyKey>,
     /// Local offline reconciliation timer interval in seconds (`0` disables timer).
     pub reconcile_interval_secs: u64,
+    /// Whether to execute declarative `dnf5` package/patch mutations during reconciliation.
+    pub apply_package_remediation: bool,
 }
 
 impl Default for ServiceConfig {
@@ -86,6 +89,7 @@ impl Default for ServiceConfig {
             sync_interval_secs: 0,
             trusted_policy_keys: Vec::new(),
             reconcile_interval_secs: 0,
+            apply_package_remediation: false,
         }
     }
 }
@@ -122,6 +126,7 @@ pub struct ServiceState {
     identity_store: Option<DeviceIdentityStore>,
     identity_key: Arc<DeviceIdentityKey>,
     collect_packages: bool,
+    apply_package_remediation: bool,
     policy_keyring: PolicyKeyRing,
     reconciler: Arc<ReconciliationEngine>,
     authorizer: Arc<dyn LocalAuthorizer>,
@@ -181,16 +186,7 @@ impl ServiceState {
             restore_cached_bundle(&policy_keyring, device_id, persisted.as_ref());
 
         let os_version = fedora_packages::detect_os_version(env!("CARGO_PKG_VERSION"));
-        let mut facts = BTreeMap::from([
-            ("agent".to_owned(), "mdm-serviced".to_owned()),
-            (
-                "tpm_backed".to_owned(),
-                identity_key.is_tpm_backed().to_string(),
-            ),
-        ]);
-        if let Some(ref cert) = client_cert {
-            facts.insert("cert_serial".to_owned(), cert.serial_hex.clone());
-        }
+        let facts = build_initial_facts(&identity_key, client_cert.as_ref());
 
         let device = DeviceRecord {
             id: device_id,
@@ -208,6 +204,7 @@ impl ServiceState {
                 policy_statuses: Vec::new(),
                 applied_policy_sequence: active_bundle.as_ref().map(|_| last_policy_sequence),
                 tamper_events: Vec::new(),
+                reboot_required: false,
             },
         };
 
@@ -228,6 +225,7 @@ impl ServiceState {
             identity_store,
             identity_key,
             collect_packages: config.collect_packages,
+            apply_package_remediation: config.apply_package_remediation,
             policy_keyring,
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
             authorizer: Arc::new(PolkitAuthorizer {
@@ -257,6 +255,26 @@ impl ServiceState {
 
     /// Evaluates all registered policy reconcilers against the active verified [`DeviceSpec`].
     pub async fn reconcile_now(&self) -> ReconciliationReport {
+        if self.apply_package_remediation {
+            let (spec, packages) = {
+                let guard = self.inner.read().await;
+                (guard.device.spec.clone(), guard.packages.clone())
+            };
+            let report = tokio::task::spawn_blocking(move || {
+                package_remediation::reconcile_packages_and_patches(
+                    &spec,
+                    packages.as_ref(),
+                    &package_remediation::SystemDnf5Executor,
+                    Utc::now(),
+                )
+            })
+            .await;
+            if let Ok(pkg_report) = report {
+                let mut guard = self.inner.write().await;
+                guard.device.status.reboot_required = pkg_report.reboot_required;
+            }
+        }
+
         let (spec, ctx) = {
             let guard = self.inner.read().await;
             (
@@ -307,17 +325,24 @@ impl ServiceState {
         if !self.collect_packages {
             return;
         }
-        let collected =
-            tokio::task::spawn_blocking(fedora_packages::collect_fedora_inventory).await;
+        let collected = tokio::task::spawn_blocking(|| {
+            let inv = fedora_packages::collect_fedora_inventory();
+            let reboot = package_remediation::PackageExecutor::detect_reboot_required(
+                &package_remediation::SystemDnf5Executor,
+            );
+            (inv, reboot)
+        })
+        .await;
         match collected {
-            Ok(Ok(inventory)) => {
+            Ok((Ok(inventory), reboot_required)) => {
                 let mut guard = self.inner.write().await;
                 guard.device.status.package_summary = inventory.summary.clone();
                 guard.device.status.compliant = inventory.summary.security_updates_count == 0;
                 guard.device.status.last_seen = inventory.collected_at;
+                guard.device.status.reboot_required = reboot_required;
                 guard.packages = Some(inventory);
             }
-            Ok(Err(err)) => {
+            Ok((Err(err), _)) => {
                 tracing::warn!(%err, "package inventory collection failed");
             }
             Err(err) => {
@@ -351,6 +376,23 @@ impl ServiceState {
             tracing::warn!(%err, "failed to persist enrollment token");
         }
     }
+}
+
+fn build_initial_facts(
+    identity_key: &DeviceIdentityKey,
+    client_cert: Option<&ClientCertBundle>,
+) -> BTreeMap<String, String> {
+    let mut facts = BTreeMap::from([
+        ("agent".to_owned(), "mdm-serviced".to_owned()),
+        (
+            "tpm_backed".to_owned(),
+            identity_key.is_tpm_backed().to_string(),
+        ),
+    ]);
+    if let Some(cert) = client_cert {
+        facts.insert("cert_serial".to_owned(), cert.serial_hex.clone());
+    }
+    facts
 }
 
 fn restore_cached_bundle(

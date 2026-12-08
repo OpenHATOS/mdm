@@ -57,6 +57,7 @@ export interface DeviceStatus {
   last_seen: string
   package_summary: PackageSummary
   facts: Record<string, string>
+  reboot_required?: boolean
 }
 
 export interface DeviceRecord {

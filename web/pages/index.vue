@@ -78,6 +78,7 @@
               ({{ device.status.package_summary.highest_severity ?? 'unknown' }})
             </span>
             <span v-else class="badge badge-ok">Up to date</span>
+            <span v-if="device.status.reboot_required" class="badge sev-important">Reboot required</span>
           </td>
           <td>{{ device.status.last_seen }}</td>
         </tr>

@@ -1,9 +1,11 @@
 //! Shared domain models and declarative state types for `OpenHATOS` MDM.
 
 pub mod mtls;
+pub mod packages;
 pub mod policy;
 
 pub use mtls::*;
+pub use packages::*;
 pub use policy::*;
 
 use chrono::{DateTime, Utc};
@@ -311,6 +313,9 @@ pub struct DeviceStatus {
     /// Recent tamper or failed unenrollment events observed by the agent.
     #[serde(default)]
     pub tamper_events: Vec<TamperEvent>,
+    /// Whether a reboot is required (e.g., pending kernel or critical library update).
+    #[serde(default)]
+    pub reboot_required: bool,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -530,6 +535,7 @@ mod tests {
                 policy_statuses: Vec::new(),
                 applied_policy_sequence: Some(1),
                 tamper_events: Vec::new(),
+                reboot_required: false,
             },
         };
 

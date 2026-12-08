@@ -82,13 +82,14 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 let api = status.api_url.as_deref().unwrap_or("(standalone)");
                 let pkg = &status.device.status.package_summary;
                 Ok(format!(
-                    "Device:           {} ({})\nPlatform:         {}\nOS Version:       {}\nEnrollment:       {:?}\nAPI URL:          {api}\nCompliant:        {}\nInstalled Pkgs:   {}\nUpdates Avail:    {}\nSecurity Patches: {}",
+                    "Device:           {} ({})\nPlatform:         {}\nOS Version:       {}\nEnrollment:       {:?}\nAPI URL:          {api}\nCompliant:        {}\nReboot Required:  {}\nInstalled Pkgs:   {}\nUpdates Avail:    {}\nSecurity Patches: {}",
                     status.device.hostname,
                     status.device.id,
                     status.device.platform,
                     status.device.status.os_version,
                     status.device.enrollment,
                     status.device.status.compliant,
+                    status.device.status.reboot_required,
                     pkg.installed_count,
                     pkg.updates_available_count,
                     pkg.security_updates_count,
