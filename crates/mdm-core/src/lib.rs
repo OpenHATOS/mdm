@@ -1,6 +1,7 @@
 //! Shared domain models and declarative state types for `OpenHATOS` MDM.
 
 pub mod auth;
+pub mod builtin_packs;
 pub mod checks;
 pub mod firewall;
 pub mod firmware;
@@ -12,6 +13,7 @@ pub mod repo_audit;
 pub mod storage;
 
 pub use auth::*;
+pub use builtin_packs::*;
 pub use checks::*;
 pub use firewall::*;
 pub use firmware::*;

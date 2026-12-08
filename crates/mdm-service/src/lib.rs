@@ -2064,4 +2064,41 @@ mod tests {
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].id.as_str(), "stub.check");
     }
+
+    #[test]
+    fn builtin_packs_match_registered_catalog_and_validate_params() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let catalog = state.check_engine.catalog();
+        for pack in mdm_core::builtin_check_packs() {
+            for entry in &pack.pack.entries {
+                let def = catalog
+                    .iter()
+                    .find(|d| d.id == entry.check_id)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "pack '{}' references unknown check '{}'",
+                            pack.pack.id, entry.check_id
+                        )
+                    });
+                for (param_name, param_val) in &entry.params {
+                    let spec = def
+                        .params
+                        .iter()
+                        .find(|p| &p.name == param_name)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "pack '{}' check '{}' sets unknown param '{}'",
+                                pack.pack.id, entry.check_id, param_name
+                            )
+                        });
+                    spec.validate(param_val).unwrap_or_else(|e| {
+                        panic!(
+                            "pack '{}' check '{}' param '{}' failed validation: {e}",
+                            pack.pack.id, entry.check_id, param_name
+                        )
+                    });
+                }
+            }
+        }
+    }
 }
