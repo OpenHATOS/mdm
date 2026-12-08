@@ -2,6 +2,10 @@
 
 Instructions for coding agents working in `OpenHATOS/mdm`.
 
+## Purpose
+
+Open source, self-hostable device management and compliance tools that give families, small businesses, and nonprofits enterprise-grade control at little or no software cost. Paid SaaS hosting and consulting fund the project, but never gate features. Read [`MISSION.md`](MISSION.md) before planning features, and use its guiding principles to resolve design trade-offs.
+
 ## Architecture
 
 - **Rust Edition 2024 / Resolver v3** multi-crate workspace (MSRV is defined in `Cargo.toml` and verified in CI; `rust-toolchain.toml` tracks `stable`).
