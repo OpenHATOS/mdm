@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod fedora_packages;
+pub mod identity;
 pub mod reconciler;
 pub mod secrets;
 
@@ -18,10 +19,12 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
+use identity::DeviceIdentityStore;
 use mdm_core::{
-    DeviceId, DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FormFactor,
-    PackageInventory, PackageSummary, Platform, PolicyKeyRing, ProblemDetails, SignedPolicyBundle,
-    SyncRequest, SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey,
+    CertRenewRequest, CertRenewResponse, ClientCertBundle, CsrEnrollRequest, CsrEnrollResponse,
+    DeviceId, DeviceIdentityKey, DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState,
+    FormFactor, PackageInventory, PackageSummary, Platform, PolicyKeyRing, ProblemDetails,
+    SignedPolicyBundle, SyncRequest, SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey,
     UnenrollVerifyRequest,
 };
 use mdm_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome, UnenrollOutcome, UnenrollRequest};
@@ -106,6 +109,7 @@ struct InnerState {
     packages: Option<PackageInventory>,
     active_bundle: Option<SignedPolicyBundle>,
     last_policy_sequence: u64,
+    client_cert: Option<ClientCertBundle>,
 }
 
 /// Shared state for the local MDM daemon.
@@ -115,6 +119,8 @@ pub struct ServiceState {
     http: Client,
     state_path: Option<PathBuf>,
     secret_store: Option<Arc<dyn DaemonSecretStore>>,
+    identity_store: Option<DeviceIdentityStore>,
+    identity_key: Arc<DeviceIdentityKey>,
     collect_packages: bool,
     policy_keyring: PolicyKeyRing,
     reconciler: Arc<ReconciliationEngine>,
@@ -140,6 +146,8 @@ impl ServiceState {
             config.state_path.as_deref().map(|p| {
                 Arc::new(SystemdCredsSecretStore::from_state_path(p)) as Arc<dyn DaemonSecretStore>
             });
+        let (identity_store, identity_key, client_cert) =
+            init_device_identity(config.state_path.as_deref());
 
         let persisted = config.state_path.as_deref().and_then(load_persisted_state);
 
@@ -169,24 +177,20 @@ impl ServiceState {
                 PolicyKeyRing::new()
             });
 
-        let mut initial_spec = DeviceSpec::default();
-        let mut active_bundle = None;
-        let mut last_policy_sequence = persisted.as_ref().map_or(0, |p| p.last_policy_sequence);
-
-        if let Some(bundle) = persisted.as_ref().and_then(|p| p.active_bundle.clone()) {
-            match policy_keyring.verify(&bundle, device_id, 0, Utc::now()) {
-                Ok(payload) => {
-                    initial_spec = payload.spec;
-                    last_policy_sequence = last_policy_sequence.max(payload.sequence);
-                    active_bundle = Some(bundle);
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "ignoring cached policy bundle that failed verification");
-                }
-            }
-        }
+        let (initial_spec, active_bundle, last_policy_sequence) =
+            restore_cached_bundle(&policy_keyring, device_id, persisted.as_ref());
 
         let os_version = fedora_packages::detect_os_version(env!("CARGO_PKG_VERSION"));
+        let mut facts = BTreeMap::from([
+            ("agent".to_owned(), "mdm-serviced".to_owned()),
+            (
+                "tpm_backed".to_owned(),
+                identity_key.is_tpm_backed().to_string(),
+            ),
+        ]);
+        if let Some(ref cert) = client_cert {
+            facts.insert("cert_serial".to_owned(), cert.serial_hex.clone());
+        }
 
         let device = DeviceRecord {
             id: device_id,
@@ -200,7 +204,7 @@ impl ServiceState {
                 compliant: true,
                 last_seen: Utc::now(),
                 package_summary: PackageSummary::default(),
-                facts: BTreeMap::from([("agent".to_owned(), "mdm-serviced".to_owned())]),
+                facts,
                 policy_statuses: Vec::new(),
                 applied_policy_sequence: active_bundle.as_ref().map(|_| last_policy_sequence),
                 tamper_events: Vec::new(),
@@ -216,10 +220,13 @@ impl ServiceState {
                 packages: None,
                 active_bundle,
                 last_policy_sequence,
+                client_cert,
             })),
             http,
             state_path: config.state_path.clone(),
             secret_store,
+            identity_store,
+            identity_key,
             collect_packages: config.collect_packages,
             policy_keyring,
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
@@ -344,6 +351,52 @@ impl ServiceState {
             tracing::warn!(%err, "failed to persist enrollment token");
         }
     }
+}
+
+fn restore_cached_bundle(
+    policy_keyring: &PolicyKeyRing,
+    device_id: DeviceId,
+    persisted: Option<&PersistedState>,
+) -> (DeviceSpec, Option<SignedPolicyBundle>, u64) {
+    let mut last_policy_sequence = persisted.map_or(0, |p| p.last_policy_sequence);
+    if let Some(bundle) = persisted.and_then(|p| p.active_bundle.clone()) {
+        match policy_keyring.verify(&bundle, device_id, 0, Utc::now()) {
+            Ok(payload) => {
+                last_policy_sequence = last_policy_sequence.max(payload.sequence);
+                return (payload.spec, Some(bundle), last_policy_sequence);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "ignoring cached policy bundle that failed verification");
+            }
+        }
+    }
+    (DeviceSpec::default(), None, last_policy_sequence)
+}
+
+fn init_device_identity(
+    state_path: Option<&Path>,
+) -> (
+    Option<DeviceIdentityStore>,
+    Arc<DeviceIdentityKey>,
+    Option<ClientCertBundle>,
+) {
+    let identity_store = state_path.map(DeviceIdentityStore::from_state_path);
+    #[expect(
+        clippy::expect_used,
+        reason = "system CSPRNG failure during ephemeral device key fallback is unrecoverable"
+    )]
+    let identity_key = Arc::new(
+        identity_store
+            .as_ref()
+            .and_then(|s| s.load_or_create_key().ok())
+            .unwrap_or_else(|| {
+                DeviceIdentityKey::generate(false).expect("generate device identity key")
+            }),
+    );
+    let client_cert = identity_store
+        .as_ref()
+        .and_then(DeviceIdentityStore::load_cert);
+    (identity_store, identity_key, client_cert)
 }
 
 fn persist_initial_state(
@@ -652,30 +705,7 @@ async fn unenroll(
         .await;
 
     match resp {
-        Ok(r) if r.status().is_success() => {
-            let now = Utc::now();
-            {
-                let mut guard = state.inner.write().await;
-                guard.api_url = None;
-                guard.enrollment_token = None;
-                guard.active_bundle = None;
-                guard.device.spec = DeviceSpec::default();
-                guard.device.enrollment = EnrollmentState::Revoked;
-                guard.device.status.applied_policy_sequence = None;
-            }
-            state.persist_current().await;
-
-            (
-                StatusCode::OK,
-                Json(UnenrollOutcome {
-                    unenrolled: true,
-                    enrollment: EnrollmentState::Revoked,
-                    message: "Device unenrolled with server authorization.".to_owned(),
-                    timestamp: now,
-                }),
-            )
-                .into_response()
-        }
+        Ok(r) if r.status().is_success() => complete_local_unenroll(&state).await.into_response(),
         Ok(r) => {
             let status = r.status();
             state
@@ -710,10 +740,39 @@ async fn unenroll(
     }
 }
 
+async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<UnenrollOutcome>) {
+    let now = Utc::now();
+    {
+        let mut guard = state.inner.write().await;
+        guard.api_url = None;
+        guard.enrollment_token = None;
+        guard.active_bundle = None;
+        guard.client_cert = None;
+        guard.device.spec = DeviceSpec::default();
+        guard.device.enrollment = EnrollmentState::Revoked;
+        guard.device.status.applied_policy_sequence = None;
+        guard.device.status.facts.remove("cert_serial");
+    }
+    if let Some(ref id_store) = state.identity_store {
+        let _ = id_store.store_cert(None);
+    }
+    state.persist_current().await;
+
+    (
+        StatusCode::OK,
+        Json(UnenrollOutcome {
+            unenrolled: true,
+            enrollment: EnrollmentState::Revoked,
+            message: "Device unenrolled with server authorization.".to_owned(),
+            timestamp: now,
+        }),
+    )
+}
+
 async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     state.refresh_packages().await;
 
-    let (api_url, token, payload, last_seq) = {
+    let (api_url, token, existing_cert) = {
         let mut guard = state.inner.write().await;
         guard.device.status.last_seen = Utc::now();
         let Some(url) = guard.api_url.clone() else {
@@ -727,27 +786,28 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
                 timestamp: Utc::now(),
             });
         };
-
-        let payload = SyncRequest {
-            device_id: guard.device.id,
-            hostname: guard.device.hostname.clone(),
-            platform: guard.device.platform,
-            form_factor: guard.device.form_factor,
-            status: guard.device.status.clone(),
-            packages: guard.packages.clone(),
-            tamper_events: guard.device.status.tamper_events.clone(),
-        };
         (
             url,
             guard.enrollment_token.clone(),
-            payload,
-            guard.last_policy_sequence,
+            guard.client_cert.clone(),
         )
     };
 
+    if existing_cert.is_none() {
+        ensure_csr_enrolled(state, &api_url, token.as_deref()).await;
+    } else if let Some(ref cert) = existing_cert
+        && cert.needs_renewal(Utc::now())
+    {
+        renew_client_cert(state, &api_url, &cert.fingerprint_sha256).await;
+    }
+
+    let (payload, last_seq, cert_fingerprint) = build_sync_payload(state).await;
+
     let endpoint = format!("{api_url}/api/v1/sync");
     let mut request = state.http.post(&endpoint).json(&payload);
-    if let Some(tok) = token {
+    if let Some(fp) = cert_fingerprint {
+        request = request.header("x-client-cert-fingerprint", fp);
+    } else if let Some(tok) = token {
         request = request.header("x-enrollment-token", tok);
     }
 
@@ -772,6 +832,10 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
         },
         Ok(resp) => {
             let status = resp.status().as_u16();
+            if status == StatusCode::FORBIDDEN.as_u16() {
+                let mut guard = state.inner.write().await;
+                guard.device.enrollment = EnrollmentState::Revoked;
+            }
             tracing::warn!(status, %endpoint, "remote MDM API rejected sync");
             Err((
                 StatusCode::BAD_GATEWAY,
@@ -797,6 +861,97 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
             ))
         }
     }
+}
+
+async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<String>) {
+    let guard = state.inner.read().await;
+    let payload = SyncRequest {
+        device_id: guard.device.id,
+        hostname: guard.device.hostname.clone(),
+        platform: guard.device.platform,
+        form_factor: guard.device.form_factor,
+        status: guard.device.status.clone(),
+        packages: guard.packages.clone(),
+        tamper_events: guard.device.status.tamper_events.clone(),
+    };
+    (
+        payload,
+        guard.last_policy_sequence,
+        guard
+            .client_cert
+            .as_ref()
+            .map(|c| c.fingerprint_sha256.clone()),
+    )
+}
+
+async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<&str>) {
+    let (device_id, hostname, platform, form_factor) = {
+        let guard = state.inner.read().await;
+        (
+            guard.device.id,
+            guard.device.hostname.clone(),
+            guard.device.platform,
+            guard.device.form_factor,
+        )
+    };
+    let req_body = CsrEnrollRequest {
+        hostname,
+        platform,
+        form_factor,
+        csr: state.identity_key.sign_csr(device_id),
+    };
+    let mut req = state
+        .http
+        .post(format!("{api_url}/api/v1/enroll/csr"))
+        .json(&req_body);
+    if let Some(tok) = token {
+        req = req.header("x-enrollment-token", tok);
+    }
+    if let Ok(resp) = req.send().await
+        && resp.status().is_success()
+        && let Ok(enrolled) = resp.json::<CsrEnrollResponse>().await
+    {
+        save_client_cert_state(state, enrolled.certificate, enrolled.enrollment).await;
+    }
+}
+
+async fn renew_client_cert(state: &ServiceState, api_url: &str, current_fingerprint: &str) {
+    let device_id = state.inner.read().await.device.id;
+    let req_body = CertRenewRequest {
+        current_fingerprint_sha256: current_fingerprint.to_owned(),
+        csr: state.identity_key.sign_csr(device_id),
+    };
+    if let Ok(resp) = state
+        .http
+        .post(format!("{api_url}/api/v1/enroll/renew"))
+        .json(&req_body)
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(renewed) = resp.json::<CertRenewResponse>().await
+    {
+        save_client_cert_state(state, renewed.certificate, renewed.enrollment).await;
+    }
+}
+
+async fn save_client_cert_state(
+    state: &ServiceState,
+    cert: ClientCertBundle,
+    enrollment: EnrollmentState,
+) {
+    if let Some(ref id_store) = state.identity_store
+        && let Err(err) = id_store.store_cert(Some(&cert))
+    {
+        tracing::warn!(%err, "failed to persist client certificate bundle");
+    }
+    let mut guard = state.inner.write().await;
+    guard.device.enrollment = enrollment;
+    guard
+        .device
+        .status
+        .facts
+        .insert("cert_serial".to_owned(), cert.serial_hex.clone());
+    guard.client_cert = Some(cert);
 }
 
 async fn apply_signed_sync_response(
@@ -1429,5 +1584,143 @@ mod tests {
         assert!(guard.api_url.is_none());
 
         server.abort();
+    }
+
+    async fn spawn_mock_csr_api() -> (String, tokio::task::JoinHandle<()>) {
+        let ca = Arc::new(mdm_core::DeviceCa::generate().expect("ca"));
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/enroll/csr",
+                post({
+                    let ca = Arc::clone(&ca);
+                    move |Json(req): Json<CsrEnrollRequest>| {
+                        let ca = Arc::clone(&ca);
+                        async move {
+                            let pubkey = mdm_core::verify_device_csr(&req.csr).expect("verify csr");
+                            let cert = ca
+                                .issue_client_cert(req.csr.device_id, &pubkey, 120)
+                                .expect("issue cert");
+                            (
+                                StatusCode::CREATED,
+                                Json(CsrEnrollResponse {
+                                    enrollment: EnrollmentState::Enrolled,
+                                    certificate: cert,
+                                }),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/enroll/renew",
+                post(move |Json(req): Json<CertRenewRequest>| async move {
+                    let ca = mdm_core::DeviceCa::generate().expect("ca2");
+                    let pubkey = mdm_core::verify_device_csr(&req.csr).expect("verify csr");
+                    let cert = ca
+                        .issue_client_cert(req.csr.device_id, &pubkey, 3600)
+                        .expect("issue rotated cert");
+                    Json(CertRenewResponse {
+                        enrollment: EnrollmentState::Enrolled,
+                        certificate: cert,
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/sync",
+                post(
+                    move |headers: axum::http::HeaderMap, Json(req): Json<SyncRequest>| async move {
+                        assert!(headers.get("x-client-cert-fingerprint").is_some());
+                        let key = mdm_core::PolicySigningKey::from_seed_bytes("k1", &[42u8; 32])
+                            .expect("deterministic key");
+                        let bundle = key
+                            .sign(&mdm_core::PolicyBundlePayload {
+                                version: mdm_core::POLICY_BUNDLE_SCHEMA_VERSION,
+                                device_id: req.device_id,
+                                sequence: 1,
+                                issued_at: Utc::now(),
+                                expires_at: None,
+                                spec: DeviceSpec::default(),
+                            })
+                            .expect("sign");
+                        Json(SyncResponse {
+                            enrollment: EnrollmentState::Enrolled,
+                            spec: DeviceSpec::default(),
+                            synced_at: Utc::now(),
+                            signed_bundle: Some(bundle),
+                        })
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock api");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn csr_enroll_and_cert_rotation_before_expiry() {
+        let dir = std::env::temp_dir().join(format!("mdm-csr-svc-{}", DeviceId::new()));
+        let state_path = dir.join("state.json");
+        let signing_key =
+            mdm_core::PolicySigningKey::from_seed_bytes("k1", &[42u8; 32]).expect("key");
+        let (api_url, server) = spawn_mock_csr_api().await;
+
+        let state = ServiceState::new(&ServiceConfig {
+            api_url: Some(api_url),
+            state_path: Some(state_path),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            ..ServiceConfig::default()
+        })
+        .with_authorizer(Arc::new(auth::AllowAllAuthorizer));
+        let app = build_router(state.clone());
+
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sync")
+                    .body(Body::empty())
+                    .expect("build sync"),
+            )
+            .await
+            .expect("call sync");
+        assert_eq!(sync_resp.status(), StatusCode::OK);
+        let initial_serial = state
+            .inner
+            .read()
+            .await
+            .client_cert
+            .as_ref()
+            .expect("client cert issued")
+            .serial_hex
+            .clone();
+
+        // Force near-expiry to trigger automatic rotation on next sync
+        {
+            let mut guard = state.inner.write().await;
+            if let Some(ref mut cert) = guard.client_cert {
+                cert.not_after = Utc::now() - chrono::Duration::seconds(5);
+            }
+        }
+        let _ = perform_sync(&state).await;
+        let rotated_serial = state
+            .inner
+            .read()
+            .await
+            .client_cert
+            .as_ref()
+            .expect("rotated cert")
+            .serial_hex
+            .clone();
+        assert_ne!(initial_serial, rotated_serial);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

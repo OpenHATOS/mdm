@@ -1,7 +1,9 @@
 //! Shared domain models and declarative state types for `OpenHATOS` MDM.
 
+pub mod mtls;
 pub mod policy;
 
+pub use mtls::*;
 pub use policy::*;
 
 use chrono::{DateTime, Utc};
