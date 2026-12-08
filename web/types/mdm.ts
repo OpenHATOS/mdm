@@ -250,3 +250,40 @@ export interface PasskeyAssertionRequest {
   signature_b64: string
   sign_count?: number
 }
+
+export interface PackEntry {
+  check_id: string
+  mode: CheckMode
+  params: Record<string, unknown>
+}
+
+export interface StoredCheckPack {
+  id: string
+  name: string
+  description: string
+  version: string
+  builtin: boolean
+  entries: PackEntry[]
+}
+
+export interface CheckOverride {
+  check_id: string
+  mode?: CheckMode | null
+  severity?: CheckSeverity | null
+  params: Record<string, unknown>
+}
+
+export interface DeviceAssignmentRequest {
+  pack_id: string
+  overrides: CheckOverride[]
+  maintenance_window_utc?: string | null
+}
+
+export interface DeviceAssignment {
+  device_id: string
+  pack_id: string
+  pack_version: string
+  overrides: CheckOverride[]
+  maintenance_window_utc?: string | null
+  updated_at: string
+}

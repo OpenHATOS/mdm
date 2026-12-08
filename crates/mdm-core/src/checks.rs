@@ -613,6 +613,88 @@ pub struct FleetComplianceReport {
     pub top_failing_checks: Vec<FailingCheckCount>,
 }
 
+/// Stored check pack record including built-in read-only flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCheckPack {
+    /// Pack definition.
+    #[serde(flatten)]
+    pub pack: CheckPack,
+    /// Built-in packs (`essentials`, `recommended`, `strict`) cannot be mutated or deleted.
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+/// Per-check override inside a [`DeviceAssignment`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckOverride {
+    /// Target check ID.
+    pub check_id: CheckId,
+    /// Optional mode override (`off` / `report` / `enforce`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<CheckMode>,
+    /// Optional severity override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+    /// Parameter overrides merged over the pack defaults.
+    #[serde(default)]
+    pub params: BTreeMap<String, ParamValue>,
+}
+
+/// Request to assign a check pack and per-check overrides to a device (`PUT /api/v1/devices/{id}/assignment`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAssignmentRequest {
+    /// Target pack ID.
+    pub pack_id: String,
+    /// Per-check overrides applied on top of the pack entries.
+    #[serde(default)]
+    pub overrides: Vec<CheckOverride>,
+    /// Optional UTC maintenance window (e.g. `"02:00-04:00"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_window_utc: Option<String>,
+}
+
+/// Stored check pack assignment for a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAssignment {
+    /// Target device ID.
+    pub device_id: crate::DeviceId,
+    /// Assigned pack ID.
+    pub pack_id: String,
+    /// Pack version at assignment time.
+    pub pack_version: String,
+    /// Per-check overrides.
+    #[serde(default)]
+    pub overrides: Vec<CheckOverride>,
+    /// Optional maintenance window in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_window_utc: Option<String>,
+    /// Resolved checks written into [`crate::DeviceSpec::checks`].
+    #[serde(default)]
+    pub resolved_checks: Vec<ResolvedCheck>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Request to create or update a custom check pack (`POST /api/v1/packs`, `PUT /api/v1/packs/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertCheckPackRequest {
+    /// Machine-readable pack ID (required when creating; optional when updating).
+    #[serde(default)]
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Description.
+    pub description: String,
+    /// Pack version string.
+    pub version: String,
+    /// Optional base built-in pack ID to clone entries from when `entries` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_from: Option<String>,
+    /// Pack entries.
+    #[serde(default)]
+    pub entries: Vec<PackEntry>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
