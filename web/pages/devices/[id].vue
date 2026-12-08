@@ -168,6 +168,33 @@
           </tbody>
         </table>
       </div>
+
+      <div v-if="firmware && (firmware.devices.length > 0 || firmware.summary.hsi_level)" class="card">
+        <div class="title-row">
+          <h2>Hardware Firmware (fwupd)</h2>
+          <span v-if="firmware.summary.hsi_level" class="badge badge-ok">{{ firmware.summary.hsi_level }}</span>
+        </div>
+        <table v-if="firmware.devices.length > 0" class="data-table">
+          <thead>
+            <tr>
+              <th>Device</th>
+              <th>Vendor</th>
+              <th>Current</th>
+              <th>Available</th>
+              <th>Security</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="fw in firmware.devices" :key="fw.device_id">
+              <td>{{ fw.name }}</td>
+              <td>{{ fw.vendor }}</td>
+              <td>{{ fw.current_version }}</td>
+              <td>{{ fw.available_version ?? '—' }}</td>
+              <td>{{ fw.security_update ? 'Security Update' : '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 </template>
@@ -175,7 +202,7 @@
 <script setup lang="ts">
 const route = useRoute()
 const id = computed(() => String(route.params.id))
-const { getDevice, getDevicePackages, getDeviceFlatpaks } = useMdmApi()
+const { getDevice, getDevicePackages, getDeviceFlatpaks, getDeviceFirmware } = useMdmApi()
 
 const searchQuery = ref('')
 const viewMode = ref<'updates' | 'security' | 'installed'>('updates')
@@ -193,6 +220,11 @@ const { data: packages } = await useAsyncData(
 const { data: flatpaks } = await useAsyncData(
   () => `device-flatpaks-${id.value}`,
   () => getDeviceFlatpaks(id.value),
+)
+
+const { data: firmware } = await useAsyncData(
+  () => `device-firmware-${id.value}`,
+  () => getDeviceFirmware(id.value),
 )
 
 const filteredUpdates = computed(() => {

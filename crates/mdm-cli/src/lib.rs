@@ -39,6 +39,8 @@ pub enum Command {
     },
     /// Display installed Flatpak applications, remotes, and available updates.
     Flatpaks,
+    /// Display hardware firmware inventory, pending LVFS updates, and HSI level.
+    Firmware,
     /// Configure the local service to enroll with a remote `mdm-api` server.
     Enroll {
         /// Base URL of the remote `mdm-api` server.
@@ -112,6 +114,14 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(serde_json::to_string_pretty(&inv)?)
             } else {
                 Ok(format_flatpaks_output(&inv))
+            }
+        }
+        Command::Firmware => {
+            let inv = client.firmware().await?;
+            if cli.json {
+                Ok(serde_json::to_string_pretty(&inv)?)
+            } else {
+                Ok(format_firmware_output(&inv))
             }
         }
         Command::Enroll { api_url } => {
@@ -202,6 +212,31 @@ fn format_packages_output(inv: &mdm_core::PackageInventory) -> String {
                 upd.name, upd.arch, upd.available_version, upd.repository
             );
         }
+    }
+    out.trim_end().to_owned()
+}
+
+fn format_firmware_output(inv: &mdm_core::FirmwareInventory) -> String {
+    let hsi = inv.summary.hsi_level.as_deref().unwrap_or("unknown");
+    let mut out = format!(
+        "HSI Level: {} | Devices: {} | Pending Updates: {} (Security: {})\n",
+        hsi,
+        inv.summary.device_count,
+        inv.summary.pending_updates,
+        inv.summary.pending_security_updates,
+    );
+    for dev in &inv.devices {
+        let avail = dev.available_version.as_deref().unwrap_or("-");
+        let sec = if dev.security_update {
+            " [SECURITY]"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "  {} ({}): {} -> {}{sec}",
+            dev.name, dev.vendor, dev.current_version, avail
+        );
     }
     out.trim_end().to_owned()
 }
