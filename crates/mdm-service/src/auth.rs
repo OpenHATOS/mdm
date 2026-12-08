@@ -50,6 +50,8 @@ pub enum PolkitAction {
     Enroll,
     /// Trigger an immediate sync with `mdm-api` (`org.openhatos.mdm.sync`).
     Sync,
+    /// Unenroll the device using a server-issued, time-bound token (`org.openhatos.mdm.unenroll`).
+    Unenroll,
 }
 
 impl PolkitAction {
@@ -59,6 +61,7 @@ impl PolkitAction {
         match self {
             Self::Enroll => "org.openhatos.mdm.enroll",
             Self::Sync => "org.openhatos.mdm.sync",
+            Self::Unenroll => "org.openhatos.mdm.unenroll",
         }
     }
 }

@@ -21,9 +21,10 @@ use chrono::{DateTime, Utc};
 use mdm_core::{
     DeviceId, DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FormFactor,
     PackageInventory, PackageSummary, Platform, PolicyKeyRing, ProblemDetails, SignedPolicyBundle,
-    SyncRequest, SyncResponse, TrustedPolicyKey,
+    SyncRequest, SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey,
+    UnenrollVerifyRequest,
 };
-use mdm_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome};
+use mdm_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome, UnenrollOutcome, UnenrollRequest};
 use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
 use reqwest::Client;
 use secrets::{DaemonSecretStore, SystemdCredsSecretStore};
@@ -202,6 +203,7 @@ impl ServiceState {
                 facts: BTreeMap::from([("agent".to_owned(), "mdm-serviced".to_owned())]),
                 policy_statuses: Vec::new(),
                 applied_policy_sequence: active_bundle.as_ref().map(|_| last_policy_sequence),
+                tamper_events: Vec::new(),
             },
         };
 
@@ -274,6 +276,23 @@ impl ServiceState {
         guard.device.status.last_seen = ctx.now;
 
         report
+    }
+
+    /// Records a tamper or failed unenrollment event to be surfaced on the next `mdm-api` sync.
+    pub async fn record_tamper_event(&self, kind: TamperEventKind, detail: impl Into<String>) {
+        let detail = detail.into();
+        tracing::warn!(%kind, %detail, "recording local tamper event");
+        let mut guard = self.inner.write().await;
+        let events = &mut guard.device.status.tamper_events;
+        if events.len() >= 100 {
+            events.remove(0);
+        }
+        events.push(TamperEvent {
+            id: DeviceId::new().as_uuid(),
+            kind,
+            detail,
+            occurred_at: Utc::now(),
+        });
     }
 
     /// Refreshes local Fedora package inventory when `collect_packages` is enabled.
@@ -380,6 +399,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/packages", get(get_packages))
         .route("/v1/enroll", post(enroll))
         .route("/v1/sync", post(trigger_sync))
+        .route("/v1/unenroll", post(unenroll))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(60),
@@ -583,6 +603,113 @@ async fn trigger_sync(
     }
 }
 
+async fn unenroll(
+    State(state): State<ServiceState>,
+    connect_info: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+    Json(req): Json<UnenrollRequest>,
+) -> impl IntoResponse {
+    if let Err(err_resp) = authorize_mutation(&state, connect_info, PolkitAction::Unenroll).await {
+        return err_resp.into_response();
+    }
+
+    let token = req.token.trim().to_owned();
+    if token.is_empty() {
+        state
+            .record_tamper_event(
+                TamperEventKind::InvalidUnenrollToken,
+                "local unenrollment attempted with empty token",
+            )
+            .await;
+        let problem = ProblemDetails::new(
+            "https://openhatos.org/problems/invalid-unenroll-token",
+            "Forbidden",
+            StatusCode::FORBIDDEN.as_u16(),
+            "A valid server-issued unenrollment token is required.",
+        );
+        return (StatusCode::FORBIDDEN, Json(problem)).into_response();
+    }
+
+    let (device_id, api_url) = {
+        let guard = state.inner.read().await;
+        (guard.device.id, guard.api_url.clone())
+    };
+    let Some(api_url) = api_url else {
+        let problem = ProblemDetails::new(
+            "https://openhatos.org/problems/not-enrolled",
+            "Bad Request",
+            StatusCode::BAD_REQUEST.as_u16(),
+            "Device is not enrolled with a remote MDM API.",
+        );
+        return (StatusCode::BAD_REQUEST, Json(problem)).into_response();
+    };
+
+    let endpoint = format!("{api_url}/api/v1/devices/{device_id}/unenroll");
+    let resp = state
+        .http
+        .post(&endpoint)
+        .json(&UnenrollVerifyRequest { token })
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            let now = Utc::now();
+            {
+                let mut guard = state.inner.write().await;
+                guard.api_url = None;
+                guard.enrollment_token = None;
+                guard.active_bundle = None;
+                guard.device.spec = DeviceSpec::default();
+                guard.device.enrollment = EnrollmentState::Revoked;
+                guard.device.status.applied_policy_sequence = None;
+            }
+            state.persist_current().await;
+
+            (
+                StatusCode::OK,
+                Json(UnenrollOutcome {
+                    unenrolled: true,
+                    enrollment: EnrollmentState::Revoked,
+                    message: "Device unenrolled with server authorization.".to_owned(),
+                    timestamp: now,
+                }),
+            )
+                .into_response()
+        }
+        Ok(r) => {
+            let status = r.status();
+            state
+                .record_tamper_event(
+                    TamperEventKind::InvalidUnenrollToken,
+                    format!("server rejected local unenroll token with HTTP {status}"),
+                )
+                .await;
+            let problem = ProblemDetails::new(
+                "https://openhatos.org/problems/invalid-unenroll-token",
+                "Forbidden",
+                StatusCode::FORBIDDEN.as_u16(),
+                "Remote MDM API rejected the unenrollment token.",
+            );
+            (StatusCode::FORBIDDEN, Json(problem)).into_response()
+        }
+        Err(err) => {
+            state
+                .record_tamper_event(
+                    TamperEventKind::UnauthorizedUnenrollAttempt,
+                    format!("local unenrollment attempted while MDM API unreachable: {err}"),
+                )
+                .await;
+            let problem = ProblemDetails::new(
+                "https://openhatos.org/problems/upstream-unreachable",
+                "Service Unavailable",
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                "Remote MDM API is unreachable to verify the unenrollment token.",
+            );
+            (StatusCode::SERVICE_UNAVAILABLE, Json(problem)).into_response()
+        }
+    }
+}
+
 async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     state.refresh_packages().await;
 
@@ -608,6 +735,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
             form_factor: guard.device.form_factor,
             status: guard.device.status.clone(),
             packages: guard.packages.clone(),
+            tamper_events: guard.device.status.tamper_events.clone(),
         };
         (
             url,
@@ -680,6 +808,12 @@ async fn apply_signed_sync_response(
 ) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     let Some(bundle) = sync_resp.signed_bundle else {
         tracing::warn!(%endpoint, "remote MDM API returned unsigned sync response");
+        state
+            .record_tamper_event(
+                TamperEventKind::PolicyBundleTampered,
+                "remote MDM API returned an unsigned sync response",
+            )
+            .await;
         return Err((
             StatusCode::BAD_GATEWAY,
             ProblemDetails::new(
@@ -698,6 +832,12 @@ async fn apply_signed_sync_response(
         Ok(v) => v,
         Err(err) => {
             tracing::warn!(%err, %endpoint, "rejected invalid or replayed policy bundle");
+            state
+                .record_tamper_event(
+                    TamperEventKind::PolicyBundleTampered,
+                    format!("policy bundle verification failed: {err}"),
+                )
+                .await;
             return Err((
                 StatusCode::BAD_GATEWAY,
                 ProblemDetails::new(
@@ -715,6 +855,7 @@ async fn apply_signed_sync_response(
         guard.device.enrollment = sync_resp.enrollment;
         guard.device.spec = verified.spec;
         guard.device.status.applied_policy_sequence = Some(verified.sequence);
+        guard.device.status.tamper_events.clear();
         guard.active_bundle = Some(bundle);
         guard.last_policy_sequence = verified.sequence;
         guard.last_sync = Some(sync_resp.synced_at);
@@ -1193,5 +1334,100 @@ mod tests {
             Some(secret)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unenroll_rejects_invalid_token_records_tamper_and_accepts_valid_server_token() {
+        let mock_app = Router::new().route(
+            "/api/v1/devices/{id}/unenroll",
+            post(|Json(req): Json<UnenrollVerifyRequest>| async move {
+                if req.token == "valid-server-token" {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "device_id": DeviceId::new(),
+                            "enrollment": EnrollmentState::Revoked,
+                            "unenrolled_at": Utc::now(),
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({"title": "Forbidden"})),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock api");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let state = ServiceState::new(&ServiceConfig {
+            api_url: Some(format!("http://{addr}")),
+            ..ServiceConfig::default()
+        })
+        .with_authorizer(Arc::new(auth::AllowAllAuthorizer));
+        let app = build_router(state.clone());
+
+        // Empty token -> 403 + tamper event
+        let empty_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/unenroll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"token":"   "}"#))
+                    .expect("build empty unenroll"),
+            )
+            .await
+            .expect("call empty unenroll");
+        assert_eq!(empty_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            state.inner.read().await.device.status.tamper_events.len(),
+            1
+        );
+
+        // Invalid server token -> 403 + second tamper event
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/unenroll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"token":"bogus"}"#))
+                    .expect("build bad unenroll"),
+            )
+            .await
+            .expect("call bad unenroll");
+        assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            state.inner.read().await.device.status.tamper_events.len(),
+            2
+        );
+
+        // Valid server token -> 200 OK and state becomes Revoked
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/unenroll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"token":"valid-server-token"}"#))
+                    .expect("build ok unenroll"),
+            )
+            .await
+            .expect("call ok unenroll");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let guard = state.inner.read().await;
+        assert_eq!(guard.device.enrollment, EnrollmentState::Revoked);
+        assert!(guard.api_url.is_none());
+
+        server.abort();
     }
 }

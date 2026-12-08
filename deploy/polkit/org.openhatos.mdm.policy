@@ -25,4 +25,14 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
+
+  <action id="org.openhatos.mdm.unenroll">
+    <description>Unenroll device from OpenHATOS MDM management</description>
+    <message>Authentication and a server-issued token are required to unenroll this device.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

@@ -3,7 +3,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
-use ring::rand::SystemRandom;
+use ring::digest::{SHA256, digest};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -431,6 +432,31 @@ fn decode_ed25519_public_key(pub_b64: &str) -> Result<Vec<u8>, PolicyBundleError
         )));
     }
     Ok(decoded)
+}
+
+/// Generates a 32-byte cryptographically random URL-safe base64 token.
+///
+/// # Errors
+///
+/// Returns [`PolicyBundleError::SigningFailed`] if the system CSPRNG fails.
+pub fn generate_random_token() -> Result<String, PolicyBundleError> {
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| PolicyBundleError::SigningFailed)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Computes a lowercase hexadecimal SHA-256 digest of a secret token for safe storage.
+#[must_use]
+pub fn hash_token_hex(token: &str) -> String {
+    use std::fmt::Write as _;
+    let sum = digest(&SHA256, token.as_bytes());
+    let mut out = String::with_capacity(sum.as_ref().len() * 2);
+    for byte in sum.as_ref() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn build_signed_message(payload_bytes: &[u8]) -> Vec<u8> {

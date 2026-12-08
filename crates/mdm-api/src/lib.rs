@@ -11,12 +11,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use mdm_core::{
     DeviceId, DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FormFactor,
     POLICY_BUNDLE_SCHEMA_VERSION, PackageInventory, Platform, PolicyBundlePayload,
-    PolicySigningKey, ProblemDetails, ReconciliationState, SyncRequest, SyncResponse,
-    TrustedPolicyKey, validate_hostname,
+    PolicySigningKey, ProblemDetails, ReconciliationState, SyncRequest, SyncResponse, TamperEvent,
+    TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest, UnenrollTokenResponse,
+    UnenrollVerifyRequest, UnenrollVerifyResponse, generate_random_token, hash_token_hex,
+    validate_hostname,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -70,9 +72,23 @@ struct StoredDevice {
 }
 
 #[derive(Debug, Clone)]
+struct StoredUnenrollToken {
+    device_id: DeviceId,
+    expires_at: DateTime<Utc>,
+    used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default)]
+struct MemoryStore {
+    devices: HashMap<DeviceId, StoredDevice>,
+    unenroll_tokens: HashMap<String, StoredUnenrollToken>,
+    tamper_events: HashMap<DeviceId, Vec<TamperEvent>>,
+}
+
+#[derive(Debug, Clone)]
 enum DeviceStore {
     Postgres(PgPool),
-    Memory(Arc<RwLock<HashMap<DeviceId, StoredDevice>>>),
+    Memory(Arc<RwLock<MemoryStore>>),
 }
 
 /// Shared application state passed into Axum handlers.
@@ -103,7 +119,7 @@ impl AppState {
         signing_key: Arc<PolicySigningKey>,
     ) -> Self {
         Self {
-            store: DeviceStore::Memory(Arc::new(RwLock::new(HashMap::new()))),
+            store: DeviceStore::Memory(Arc::new(RwLock::new(MemoryStore::default()))),
             enrollment_token,
             signing_keys: Arc::new(RwLock::new(vec![signing_key])),
         }
@@ -188,6 +204,13 @@ struct PackagesQuery {
     search: Option<String>,
 }
 
+/// Response wrapper for `GET /api/v1/devices/{id}/tamper-events`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TamperEventsResponse {
+    /// Recorded tamper and failed unenrollment events for the device.
+    pub events: Vec<TamperEvent>,
+}
+
 /// Centralized API error serialized as RFC 9457 Problem Details.
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -198,6 +221,10 @@ pub enum ApiError {
     /// Missing or invalid enrollment token.
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+
+    /// Operation denied by policy or invalid/expired unenrollment token.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
 
     /// Requested resource was not found.
     #[error("not found: {0}")]
@@ -221,6 +248,12 @@ impl IntoResponse for ApiError {
                 StatusCode::UNAUTHORIZED,
                 "https://openhatos.org/problems/unauthorized",
                 "Unauthorized",
+                msg,
+            ),
+            Self::Forbidden(msg) => (
+                StatusCode::FORBIDDEN,
+                "https://openhatos.org/problems/forbidden",
+                "Forbidden",
                 msg,
             ),
             Self::NotFound(msg) => (
@@ -273,6 +306,12 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", get(get_device))
         .route("/api/v1/devices/{id}/packages", get(get_device_packages))
+        .route(
+            "/api/v1/devices/{id}/unenroll-token",
+            post(issue_unenroll_token),
+        )
+        .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
+        .route("/api/v1/devices/{id}/tamper-events", get(get_tamper_events))
         .route("/api/v1/sync", post(sync_device))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -363,9 +402,9 @@ async fn list_devices(
                 .map(|row| row_to_device_record(&row))
                 .collect::<Result<Vec<_>, _>>()?
         }
-        DeviceStore::Memory(map) => {
-            let guard = map.read().await;
-            guard.values().map(|s| s.record.clone()).collect()
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard.devices.values().map(|s| s.record.clone()).collect()
         }
     };
 
@@ -414,9 +453,10 @@ async fn get_device(
                 None => return Err(ApiError::NotFound(format!("device {device_id} not found"))),
             }
         }
-        DeviceStore::Memory(map) => {
-            let guard = map.read().await;
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
             guard
+                .devices
                 .get(&device_id)
                 .map(|s| s.record.clone())
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?
@@ -453,9 +493,10 @@ async fn get_device_packages(
                 })?;
             raw.map(|j| j.0)
         }
-        DeviceStore::Memory(map) => {
-            let guard = map.read().await;
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
             let stored = guard
+                .devices
                 .get(&device_id)
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
             stored.packages.clone()
@@ -529,6 +570,7 @@ async fn sync_device(
     }
 
     let synced_at = Utc::now();
+    let incoming_tamper_events = req.tamper_events;
 
     let (enrollment, spec, sequence) = upsert_synced_device(
         &state.store,
@@ -541,6 +583,10 @@ async fn sync_device(
         synced_at,
     )
     .await?;
+
+    if !incoming_tamper_events.is_empty() {
+        record_tamper_events(&state.store, req.device_id, &incoming_tamper_events).await?;
+    }
 
     let bundle = sign_device_bundle(&state, req.device_id, sequence, synced_at, &spec).await?;
 
@@ -615,9 +661,10 @@ async fn upsert_synced_device(
             let sequence = u64::try_from(seq_raw).map_err(|_| ApiError::Internal)?;
             Ok((enrollment, spec.0, sequence))
         }
-        DeviceStore::Memory(map) => {
-            let mut guard = map.write().await;
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
             let entry = guard
+                .devices
                 .entry(device_id)
                 .and_modify(|existing| {
                     existing.record.hostname.clone_from(&hostname);
@@ -676,6 +723,390 @@ async fn sign_device_bundle(
             tracing::error!(%err, "failed to sign policy bundle");
             ApiError::Internal
         })
+}
+
+async fn issue_unenroll_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Option<Json<UnenrollTokenIssueRequest>>,
+) -> Result<(StatusCode, Json<UnenrollTokenResponse>), ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let ttl_secs = req
+        .and_then(|Json(r)| r.ttl_secs)
+        .unwrap_or(300)
+        .clamp(30, 3600);
+    let ttl_i64 = i64::try_from(ttl_secs).unwrap_or(300);
+    let expires_at = Utc::now() + ChronoDuration::seconds(ttl_i64);
+    let token = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let token_hash = hash_token_hex(&token);
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let exists = sqlx::query("SELECT 1 FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|err| {
+                    tracing::error!(%err, "failed to verify device before issuing unenroll token");
+                    ApiError::Internal
+                })?;
+            if exists.is_none() {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            sqlx::query(
+                "INSERT INTO unenroll_tokens (token_hash, device_id, expires_at) VALUES ($1, $2, $3)",
+            )
+            .bind(&token_hash)
+            .bind(device_id.as_uuid())
+            .bind(expires_at)
+            .execute(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to persist unenroll token");
+                ApiError::Internal
+            })?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            guard.unenroll_tokens.insert(
+                token_hash,
+                StoredUnenrollToken {
+                    device_id,
+                    expires_at,
+                    used_at: None,
+                },
+            );
+        }
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(UnenrollTokenResponse {
+            device_id,
+            token,
+            expires_at,
+        }),
+    ))
+}
+
+async fn verify_unenroll(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UnenrollVerifyRequest>,
+) -> Result<Json<UnenrollVerifyResponse>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let token = req.token.trim();
+    if token.is_empty() {
+        record_failed_unenroll(
+            &state.store,
+            device_id,
+            TamperEventKind::InvalidUnenrollToken,
+            "empty unenrollment token presented",
+        )
+        .await;
+        return Err(ApiError::Forbidden("invalid unenrollment token".to_owned()));
+    }
+
+    let token_hash = hash_token_hex(token);
+    let now = Utc::now();
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            verify_unenroll_postgres(pool, device_id, &token_hash, now).await
+        }
+        DeviceStore::Memory(mem) => verify_unenroll_memory(mem, device_id, &token_hash, now).await,
+    }
+}
+
+async fn verify_unenroll_postgres(
+    pool: &PgPool,
+    device_id: DeviceId,
+    token_hash: &str,
+    now: DateTime<Utc>,
+) -> Result<Json<UnenrollVerifyResponse>, ApiError> {
+    let device_exists = sqlx::query("SELECT 1 FROM devices WHERE id = $1")
+        .bind(device_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    if device_exists.is_none() {
+        return Err(ApiError::NotFound(format!("device {device_id} not found")));
+    }
+
+    let row = sqlx::query(
+        "SELECT device_id, expires_at, used_at FROM unenroll_tokens WHERE token_hash = $1",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+
+    let Some(row) = row else {
+        record_failed_unenroll_pg(
+            pool,
+            device_id,
+            TamperEventKind::InvalidUnenrollToken,
+            "unknown unenrollment token presented",
+        )
+        .await;
+        return Err(ApiError::Forbidden("invalid unenrollment token".to_owned()));
+    };
+
+    let token_device: Uuid = row.try_get("device_id").map_err(|_| ApiError::Internal)?;
+    let expires_at: DateTime<Utc> = row.try_get("expires_at").map_err(|_| ApiError::Internal)?;
+    let used_at: Option<DateTime<Utc>> = row.try_get("used_at").map_err(|_| ApiError::Internal)?;
+
+    if token_device != device_id.as_uuid() || used_at.is_some() {
+        record_failed_unenroll_pg(
+            pool,
+            device_id,
+            TamperEventKind::InvalidUnenrollToken,
+            "unenrollment token already used or bound to another device",
+        )
+        .await;
+        return Err(ApiError::Forbidden("invalid unenrollment token".to_owned()));
+    }
+
+    if now > expires_at {
+        record_failed_unenroll_pg(
+            pool,
+            device_id,
+            TamperEventKind::ExpiredUnenrollToken,
+            "expired unenrollment token presented",
+        )
+        .await;
+        return Err(ApiError::Forbidden(
+            "unenrollment token has expired".to_owned(),
+        ));
+    }
+
+    let updated = sqlx::query(
+        "UPDATE unenroll_tokens SET used_at = $1 WHERE token_hash = $2 AND used_at IS NULL",
+    )
+    .bind(now)
+    .bind(token_hash)
+    .execute(pool)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::Forbidden(
+            "unenrollment token already consumed".to_owned(),
+        ));
+    }
+
+    let revoked_json = serialize_enum(&EnrollmentState::Revoked)?;
+    sqlx::query("UPDATE devices SET enrollment = $1, updated_at = $2 WHERE id = $3")
+        .bind(&revoked_json)
+        .bind(now)
+        .bind(device_id.as_uuid())
+        .execute(pool)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+
+    Ok(Json(UnenrollVerifyResponse {
+        device_id,
+        enrollment: EnrollmentState::Revoked,
+        unenrolled_at: now,
+    }))
+}
+
+async fn verify_unenroll_memory(
+    mem: &Arc<RwLock<MemoryStore>>,
+    device_id: DeviceId,
+    token_hash: &str,
+    now: DateTime<Utc>,
+) -> Result<Json<UnenrollVerifyResponse>, ApiError> {
+    let mut guard = mem.write().await;
+    if !guard.devices.contains_key(&device_id) {
+        return Err(ApiError::NotFound(format!("device {device_id} not found")));
+    }
+
+    let validation = match guard.unenroll_tokens.get(token_hash) {
+        None => Err((
+            TamperEventKind::InvalidUnenrollToken,
+            "unknown unenrollment token presented",
+            "invalid unenrollment token",
+        )),
+        Some(tok) if tok.device_id != device_id || tok.used_at.is_some() => Err((
+            TamperEventKind::InvalidUnenrollToken,
+            "unenrollment token already used or bound to another device",
+            "invalid unenrollment token",
+        )),
+        Some(tok) if now > tok.expires_at => Err((
+            TamperEventKind::ExpiredUnenrollToken,
+            "expired unenrollment token presented",
+            "unenrollment token has expired",
+        )),
+        Some(_) => Ok(()),
+    };
+
+    if let Err((kind, detail, err_msg)) = validation {
+        tracing::warn!(%device_id, %kind, "{detail}");
+        guard
+            .tamper_events
+            .entry(device_id)
+            .or_default()
+            .push(TamperEvent {
+                id: Uuid::new_v4(),
+                kind,
+                detail: detail.to_owned(),
+                occurred_at: now,
+            });
+        return Err(ApiError::Forbidden(err_msg.to_owned()));
+    }
+
+    if let Some(tok) = guard.unenroll_tokens.get_mut(token_hash) {
+        tok.used_at = Some(now);
+    }
+    if let Some(dev) = guard.devices.get_mut(&device_id) {
+        dev.record.enrollment = EnrollmentState::Revoked;
+    }
+
+    Ok(Json(UnenrollVerifyResponse {
+        device_id,
+        enrollment: EnrollmentState::Revoked,
+        unenrolled_at: now,
+    }))
+}
+
+async fn get_tamper_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TamperEventsResponse>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let events = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let exists = sqlx::query("SELECT 1 FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            if exists.is_none() {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            let rows = sqlx::query(
+                "SELECT id, kind, detail, occurred_at FROM tamper_events WHERE device_id = $1 ORDER BY occurred_at DESC",
+            )
+            .bind(device_id.as_uuid())
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+
+            rows.into_iter()
+                .map(|row| {
+                    let event_id: Uuid = row.try_get("id").map_err(|_| ApiError::Internal)?;
+                    let kind_raw: String = row.try_get("kind").map_err(|_| ApiError::Internal)?;
+                    let kind: TamperEventKind = deserialize_enum(&kind_raw)?;
+                    let detail: String = row.try_get("detail").map_err(|_| ApiError::Internal)?;
+                    let occurred_at: DateTime<Utc> =
+                        row.try_get("occurred_at").map_err(|_| ApiError::Internal)?;
+                    Ok(TamperEvent {
+                        id: event_id,
+                        kind,
+                        detail,
+                        occurred_at,
+                    })
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            guard
+                .tamper_events
+                .get(&device_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    Ok(Json(TamperEventsResponse { events }))
+}
+
+async fn record_tamper_events(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    events: &[TamperEvent],
+) -> Result<(), ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            for event in events {
+                let kind_json = serialize_enum(&event.kind)?;
+                sqlx::query(
+                    "INSERT INTO tamper_events (id, device_id, kind, detail, occurred_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(event.id)
+                .bind(device_id.as_uuid())
+                .bind(&kind_json)
+                .bind(&event.detail)
+                .bind(event.occurred_at)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let entry = guard.tamper_events.entry(device_id).or_default();
+            for event in events {
+                if !entry.iter().any(|existing| existing.id == event.id) {
+                    entry.push(event.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn record_failed_unenroll(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    kind: TamperEventKind,
+    detail: &str,
+) {
+    tracing::warn!(%device_id, %kind, "{detail}");
+    if let DeviceStore::Postgres(pool) = store {
+        record_failed_unenroll_pg(pool, device_id, kind, detail).await;
+    } else if let DeviceStore::Memory(mem) = store {
+        let mut guard = mem.write().await;
+        if guard.devices.contains_key(&device_id) {
+            guard
+                .tamper_events
+                .entry(device_id)
+                .or_default()
+                .push(TamperEvent {
+                    id: Uuid::new_v4(),
+                    kind,
+                    detail: detail.to_owned(),
+                    occurred_at: Utc::now(),
+                });
+        }
+    }
+}
+
+async fn record_failed_unenroll_pg(
+    pool: &PgPool,
+    device_id: DeviceId,
+    kind: TamperEventKind,
+    detail: &str,
+) {
+    tracing::warn!(%device_id, %kind, "{detail}");
+    if let Ok(kind_json) = serialize_enum(&kind) {
+        let _ = sqlx::query(
+            "INSERT INTO tamper_events (id, device_id, kind, detail, occurred_at) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(device_id.as_uuid())
+        .bind(kind_json)
+        .bind(detail)
+        .bind(Utc::now())
+        .execute(pool)
+        .await;
+    }
 }
 
 fn parse_device_id(id: &str) -> Result<DeviceId, ApiError> {
@@ -817,8 +1248,10 @@ mod tests {
                 facts: BTreeMap::new(),
                 policy_statuses: Vec::new(),
                 applied_policy_sequence: None,
+                tamper_events: Vec::new(),
             },
             packages: Some(inv),
+            tamper_events: Vec::new(),
         };
 
         let sync_resp = app
@@ -894,8 +1327,10 @@ mod tests {
                 facts: BTreeMap::new(),
                 policy_statuses: Vec::new(),
                 applied_policy_sequence: None,
+                tamper_events: Vec::new(),
             },
             packages: None,
+            tamper_events: Vec::new(),
         };
 
         let resp = app
@@ -956,8 +1391,10 @@ mod tests {
                     facts: BTreeMap::new(),
                     policy_statuses: Vec::new(),
                     applied_policy_sequence: None,
+                    tamper_events: Vec::new(),
                 },
                 packages: None,
+                tamper_events: Vec::new(),
             };
             let resp = app
                 .clone()
@@ -1034,8 +1471,10 @@ mod tests {
                 facts: BTreeMap::new(),
                 policy_statuses: Vec::new(),
                 applied_policy_sequence: None,
+                tamper_events: Vec::new(),
             },
             packages: None,
+            tamper_events: Vec::new(),
         };
         let resp = app
             .oneshot(
@@ -1060,6 +1499,153 @@ mod tests {
         let keyring =
             mdm_core::PolicyKeyRing::from_keys(&keys_payload.keys).expect("build keyring");
         assert!(keyring.verify(&bundle, device_id, 0, Utc::now()).is_ok());
+    }
+
+    async fn register_test_device(app: &Router, device_id: DeviceId, hostname: &str) {
+        let sync_req = SyncRequest {
+            device_id,
+            hostname: hostname.to_owned(),
+            platform: Platform::Fedora,
+            form_factor: FormFactor::Desktop,
+            status: DeviceStatus {
+                os_version: "45".to_owned(),
+                compliant: true,
+                last_seen: Utc::now(),
+                package_summary: PackageSummary::default(),
+                facts: BTreeMap::new(),
+                policy_statuses: Vec::new(),
+                applied_policy_sequence: None,
+                tamper_events: Vec::new(),
+            },
+            packages: None,
+            tamper_events: Vec::new(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize"),
+                    ))
+                    .expect("build sync"),
+            )
+            .await
+            .expect("sync");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn time_bound_unenroll_token_is_single_use_and_audits_tamper_attempts() {
+        let app = build_router(AppState::default(), &[]);
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "fedora45-ws-unenroll").await;
+
+        // Issue single-use token
+        let issue_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/unenroll-token"))
+                    .body(Body::empty())
+                    .expect("build issue"),
+            )
+            .await
+            .expect("issue token");
+        assert_eq!(issue_resp.status(), StatusCode::CREATED);
+        let issue_bytes = axum::body::to_bytes(issue_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read issue");
+        let issued: UnenrollTokenResponse =
+            serde_json::from_slice(&issue_bytes).expect("parse token");
+
+        // Wrong token is rejected with 403 and logged as tamper event
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/unenroll"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"token":"wrong-token"}"#))
+                    .expect("build bad unenroll"),
+            )
+            .await
+            .expect("bad unenroll");
+        assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+        // Valid token succeeds once
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/unenroll"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UnenrollVerifyRequest {
+                            token: issued.token.clone(),
+                        })
+                        .expect("serialize verify"),
+                    ))
+                    .expect("build ok unenroll"),
+            )
+            .await
+            .expect("ok unenroll");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read ok");
+        let verified: UnenrollVerifyResponse =
+            serde_json::from_slice(&ok_bytes).expect("parse verify");
+        assert_eq!(verified.enrollment, EnrollmentState::Revoked);
+
+        // Reusing the same token fails with 403 and logs another tamper event
+        let reuse_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/unenroll"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UnenrollVerifyRequest {
+                            token: issued.token,
+                        })
+                        .expect("serialize reuse"),
+                    ))
+                    .expect("build reuse"),
+            )
+            .await
+            .expect("reuse unenroll");
+        assert_eq!(reuse_resp.status(), StatusCode::FORBIDDEN);
+
+        // Tamper events are surfaced on GET /api/v1/devices/{id}/tamper-events
+        let events_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/devices/{device_id}/tamper-events"))
+                    .body(Body::empty())
+                    .expect("build tamper events"),
+            )
+            .await
+            .expect("get tamper events");
+        assert_eq!(events_resp.status(), StatusCode::OK);
+        let events_bytes = axum::body::to_bytes(events_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read events");
+        let parsed: TamperEventsResponse =
+            serde_json::from_slice(&events_bytes).expect("parse events");
+        assert_eq!(parsed.events.len(), 2);
+        assert!(
+            parsed
+                .events
+                .iter()
+                .all(|e| e.kind == TamperEventKind::InvalidUnenrollToken)
+        );
     }
 
     #[tokio::test]

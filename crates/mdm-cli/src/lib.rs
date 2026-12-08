@@ -4,7 +4,7 @@
 
 use clap::{Parser, Subcommand};
 use mdm_ipc::{
-    DEFAULT_SERVICE_URL, EnrollRequest, LocalServiceClient, Oo7SecretServiceStore,
+    DEFAULT_SERVICE_URL, EnrollRequest, LocalServiceClient, Oo7SecretServiceStore, UnenrollRequest,
     UserSecretStore as _,
 };
 use std::fmt::Write as _;
@@ -45,6 +45,12 @@ pub enum Command {
     },
     /// Trigger an immediate sync with the configured remote `mdm-api` server.
     Sync,
+    /// Unenroll this device using a server-issued, time-bound token.
+    Unenroll {
+        /// Single-use unenrollment token issued by `mdm-api`.
+        #[arg(long, env = "MDM_UNENROLL_TOKEN")]
+        token: String,
+    },
 }
 
 /// Errors produced by CLI execution.
@@ -133,6 +139,17 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 ))
             }
         }
+        Command::Unenroll { token } => {
+            let outcome = client.unenroll(&UnenrollRequest { token }).await?;
+            if cli.json {
+                Ok(serde_json::to_string_pretty(&outcome)?)
+            } else {
+                Ok(format!(
+                    "Unenrolled: {} ({:?}) - {}",
+                    outcome.unenrolled, outcome.enrollment, outcome.message
+                ))
+            }
+        }
     }
 }
 
@@ -207,6 +224,16 @@ mod tests {
         match cli.command {
             Command::Enroll { api_url } => assert_eq!(api_url, "https://mdm.example.com"),
             _ => panic!("expected enroll command"),
+        }
+    }
+
+    #[test]
+    fn parses_unenroll_subcommand() {
+        let cli =
+            Cli::try_parse_from(["mdm", "unenroll", "--token", "tok-123"]).expect("parse unenroll");
+        match cli.command {
+            Command::Unenroll { token } => assert_eq!(token, "tok-123"),
+            _ => panic!("expected unenroll command"),
         }
     }
 }
