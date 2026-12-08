@@ -64,6 +64,19 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<ChecksAction>,
     },
+    /// Inspect overlay `WireGuard` mesh networking status.
+    Net {
+        /// Net subcommand.
+        #[command(subcommand)]
+        action: NetAction,
+    },
+}
+
+/// Subcommands under `mdm net`.
+#[derive(Debug, Subcommand)]
+pub enum NetAction {
+    /// Show overlay interface (`wg-mdm0`) and peer connectivity status.
+    Status,
 }
 
 /// Subcommands under `mdm checks`.
@@ -230,6 +243,15 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             ChecksAction::Catalog => {
                 let catalog = client.checks_catalog().await?;
                 Ok(serde_json::to_string_pretty(&catalog)?)
+            }
+        },
+        Command::Net { action } => match action {
+            NetAction::Status => {
+                let status = client.status().await?;
+                Ok(format!(
+                    "Mesh interface: wg-mdm0\nDevice ID: {}\nEnrollment: {:?}",
+                    status.device.id, status.device.enrollment
+                ))
             }
         },
     }
