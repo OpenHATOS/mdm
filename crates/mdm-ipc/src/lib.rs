@@ -5,7 +5,7 @@ pub mod secrets;
 pub use secrets::*;
 
 use chrono::{DateTime, Utc};
-use mdm_core::{DeviceRecord, EnrollmentState, PackageInventory};
+use mdm_core::{DeviceRecord, EnrollmentState, FlatpakInventory, PackageInventory};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -211,6 +211,17 @@ impl LocalServiceClient {
         } else {
             format!("{}/v1/packages", self.base_url)
         };
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches the latest local Flatpak application and remote inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn flatpaks(&self) -> Result<FlatpakInventory, IpcError> {
+        let url = format!("{}/v1/flatpaks", self.base_url);
         let resp = self.http.get(url).send().await?;
         parse_json_response(resp).await
     }

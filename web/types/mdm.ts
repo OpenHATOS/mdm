@@ -51,6 +51,45 @@ export interface DeviceSpec {
   packages: string[]
 }
 
+export interface FlatpakApp {
+  app_id: string
+  name: string
+  version: string
+  branch: string
+  origin: string
+  installation: 'system' | 'user'
+  runtime: string | null
+}
+
+export interface FlatpakRemote {
+  name: string
+  url: string
+  installation: 'system' | 'user'
+  filtered: boolean
+  disabled: boolean
+}
+
+export interface FlatpakUpdate {
+  app_id: string
+  branch: string
+  origin: string
+  version: string | null
+}
+
+export interface FlatpakSummary {
+  installed_count: number
+  remotes_count: number
+  updates_available_count: number
+}
+
+export interface FlatpakInventory {
+  collected_at: string
+  summary: FlatpakSummary
+  apps: FlatpakApp[]
+  remotes: FlatpakRemote[]
+  updates: FlatpakUpdate[]
+}
+
 export interface DeviceStatus {
   os_version: string
   compliant: boolean
@@ -58,6 +97,7 @@ export interface DeviceStatus {
   package_summary: PackageSummary
   facts: Record<string, string>
   reboot_required?: boolean
+  flatpak_summary?: FlatpakSummary | null
 }
 
 export interface DeviceRecord {

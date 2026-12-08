@@ -37,6 +37,8 @@ pub enum Command {
         #[arg(long)]
         security_only: bool,
     },
+    /// Display installed Flatpak applications, remotes, and available updates.
+    Flatpaks,
     /// Configure the local service to enroll with a remote `mdm-api` server.
     Enroll {
         /// Base URL of the remote `mdm-api` server.
@@ -102,6 +104,14 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(serde_json::to_string_pretty(&inv)?)
             } else {
                 Ok(format_packages_output(&inv))
+            }
+        }
+        Command::Flatpaks => {
+            let inv = client.flatpaks().await?;
+            if cli.json {
+                Ok(serde_json::to_string_pretty(&inv)?)
+            } else {
+                Ok(format_flatpaks_output(&inv))
             }
         }
         Command::Enroll { api_url } => {
@@ -192,6 +202,21 @@ fn format_packages_output(inv: &mdm_core::PackageInventory) -> String {
                 upd.name, upd.arch, upd.available_version, upd.repository
             );
         }
+    }
+    out.trim_end().to_owned()
+}
+
+fn format_flatpaks_output(inv: &mdm_core::FlatpakInventory) -> String {
+    let mut out = format!(
+        "Flatpak Apps: {} | Remotes: {} | Updates: {}\n",
+        inv.summary.installed_count, inv.summary.remotes_count, inv.summary.updates_available_count,
+    );
+    for app in &inv.apps {
+        let _ = writeln!(
+            out,
+            "  {} ({}) {} [{}]",
+            app.app_id, app.version, app.origin, app.branch
+        );
     }
     out.trim_end().to_owned()
 }

@@ -14,7 +14,7 @@ use axum::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use mdm_core::{
     CertRenewRequest, CertRenewResponse, CsrEnrollRequest, CsrEnrollResponse, DeviceCa, DeviceId,
-    DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FormFactor,
+    DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState, FlatpakInventory, FormFactor,
     POLICY_BUNDLE_SCHEMA_VERSION, PackageInventory, Platform, PolicyBundlePayload,
     PolicySigningKey, ProblemDetails, ReconciliationState, RevokeDeviceResponse, SyncRequest,
     SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest,
@@ -75,6 +75,7 @@ impl Default for ApiConfig {
 struct StoredDevice {
     record: DeviceRecord,
     packages: Option<PackageInventory>,
+    flatpak: Option<FlatpakInventory>,
     policy_sequence: u64,
 }
 
@@ -385,6 +386,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", get(get_device))
         .route("/api/v1/devices/{id}/packages", get(get_device_packages))
+        .route("/api/v1/devices/{id}/flatpaks", get(get_device_flatpaks))
         .route(
             "/api/v1/devices/{id}/unenroll-token",
             post(issue_unenroll_token),
@@ -631,6 +633,48 @@ async fn get_device_packages(
     Ok(Json(inv))
 }
 
+async fn get_device_flatpaks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<FlatpakInventory>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let flatpak_opt = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("SELECT flatpak FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|err| {
+                    tracing::error!(%err, "failed to fetch flatpak inventory from PostgreSQL");
+                    ApiError::Internal
+                })?;
+
+            let Some(row) = row else {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            };
+
+            let raw: Option<sqlx::types::Json<FlatpakInventory>> =
+                row.try_get("flatpak").map_err(|err| {
+                    tracing::error!(%err, "failed to decode flatpak JSONB");
+                    ApiError::Internal
+                })?;
+            raw.map(|j| j.0)
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let stored = guard
+                .devices
+                .get(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            stored.flatpak.clone()
+        }
+    };
+
+    Ok(Json(flatpak_opt.unwrap_or_else(|| {
+        FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new())
+    })))
+}
+
 async fn sync_device(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -663,6 +707,9 @@ async fn sync_device(
         .to_owned();
 
     let mut status = req.status;
+    if let Some(ref fp) = req.flatpak {
+        status.flatpak_summary = Some(fp.summary.clone());
+    }
     let has_policy_drift = status.policy_statuses.iter().any(|p| {
         matches!(
             p.state,
@@ -687,6 +734,7 @@ async fn sync_device(
         req.form_factor,
         status,
         req.packages,
+        req.flatpak,
         synced_at,
     )
     .await?;
@@ -717,6 +765,7 @@ async fn upsert_synced_device(
     form_factor: FormFactor,
     status: DeviceStatus,
     packages: Option<PackageInventory>,
+    flatpak: Option<FlatpakInventory>,
     synced_at: chrono::DateTime<Utc>,
 ) -> Result<(EnrollmentState, DeviceSpec, u64), ApiError> {
     match store {
@@ -728,8 +777,8 @@ async fn upsert_synced_device(
 
             let row = sqlx::query(
                 r"
-                INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, packages, updated_at, policy_sequence)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1)
+                INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, packages, flatpak, updated_at, policy_sequence)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)
                 ON CONFLICT (id) DO UPDATE SET
                     hostname = EXCLUDED.hostname,
                     platform = EXCLUDED.platform,
@@ -737,6 +786,7 @@ async fn upsert_synced_device(
                     enrollment = EXCLUDED.enrollment,
                     status = EXCLUDED.status,
                     packages = COALESCE(EXCLUDED.packages, devices.packages),
+                    flatpak = COALESCE(EXCLUDED.flatpak, devices.flatpak),
                     updated_at = EXCLUDED.updated_at,
                     policy_sequence = devices.policy_sequence + 1
                 RETURNING enrollment, spec, policy_sequence
@@ -750,6 +800,7 @@ async fn upsert_synced_device(
             .bind(sqlx::types::Json(&default_spec))
             .bind(sqlx::types::Json(&status))
             .bind(packages.as_ref().map(sqlx::types::Json))
+            .bind(flatpak.as_ref().map(sqlx::types::Json))
             .bind(synced_at)
             .fetch_one(pool)
             .await
@@ -782,6 +833,9 @@ async fn upsert_synced_device(
                     if packages.is_some() {
                         existing.packages.clone_from(&packages);
                     }
+                    if flatpak.is_some() {
+                        existing.flatpak.clone_from(&flatpak);
+                    }
                     existing.policy_sequence = existing.policy_sequence.saturating_add(1);
                 })
                 .or_insert_with(|| StoredDevice {
@@ -795,6 +849,7 @@ async fn upsert_synced_device(
                         status,
                     },
                     packages,
+                    flatpak,
                     policy_sequence: 1,
                 });
             Ok((
@@ -1254,6 +1309,7 @@ async fn enroll_csr(
         tamper_events: Vec::new(),
         reboot_required: false,
         repo_audit: None,
+        flatpak_summary: None,
     };
 
     let (enrollment, _, _) = upsert_synced_device(
@@ -1263,6 +1319,7 @@ async fn enroll_csr(
         req.platform,
         req.form_factor,
         status,
+        None,
         None,
         now,
     )
@@ -1611,26 +1668,8 @@ mod tests {
             }],
         );
 
-        let sync_req = SyncRequest {
-            device_id,
-            hostname: "fedora45-ws-01".to_owned(),
-            platform: Platform::Fedora,
-            form_factor: FormFactor::Desktop,
-            status: DeviceStatus {
-                os_version: "Fedora Linux 45 (Workstation Edition)".to_owned(),
-                compliant: true,
-                last_seen: Utc::now(),
-                package_summary: PackageSummary::default(),
-                facts: BTreeMap::new(),
-                policy_statuses: Vec::new(),
-                applied_policy_sequence: None,
-                tamper_events: Vec::new(),
-                reboot_required: false,
-                repo_audit: None,
-            },
-            packages: Some(inv),
-            tamper_events: Vec::new(),
-        };
+        let mut sync_req = build_test_sync_req(device_id, "fedora45-ws-01");
+        sync_req.packages = Some(inv);
 
         let sync_resp = app
             .clone()
@@ -1708,9 +1747,11 @@ mod tests {
                 tamper_events: Vec::new(),
                 reboot_required: false,
                 repo_audit: None,
+                flatpak_summary: None,
             },
             packages: None,
             tamper_events: Vec::new(),
+            flatpak: None,
         };
 
         let resp = app
@@ -1774,9 +1815,11 @@ mod tests {
                     tamper_events: Vec::new(),
                     reboot_required: false,
                     repo_audit: None,
+                    flatpak_summary: None,
                 },
                 packages: None,
                 tamper_events: Vec::new(),
+                flatpak: None,
             };
             let resp = app
                 .clone()
@@ -1856,9 +1899,11 @@ mod tests {
                 tamper_events: Vec::new(),
                 reboot_required: false,
                 repo_audit: None,
+                flatpak_summary: None,
             },
             packages: None,
             tamper_events: Vec::new(),
+            flatpak: None,
         };
         let resp = app
             .oneshot(
@@ -1902,9 +1947,11 @@ mod tests {
                 tamper_events: Vec::new(),
                 reboot_required: false,
                 repo_audit: None,
+                flatpak_summary: None,
             },
             packages: None,
             tamper_events: Vec::new(),
+            flatpak: None,
         }
     }
 

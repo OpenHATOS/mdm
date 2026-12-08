@@ -1,10 +1,12 @@
 //! Shared domain models and declarative state types for `OpenHATOS` MDM.
 
+pub mod flatpak;
 pub mod mtls;
 pub mod packages;
 pub mod policy;
 pub mod repo_audit;
 
+pub use flatpak::*;
 pub use mtls::*;
 pub use packages::*;
 pub use policy::*;
@@ -292,6 +294,9 @@ pub struct DeviceSpec {
     /// Declarative corporate RPM repository definitions.
     #[serde(default)]
     pub managed_repos: Vec<ManagedRepoSpec>,
+    /// Declarative Flatpak remote and application policy.
+    #[serde(default)]
+    pub flatpak: Option<FlatpakPolicySpec>,
 }
 
 /// Observed state reported by a device agent.
@@ -324,6 +329,9 @@ pub struct DeviceStatus {
     /// RPM 6.1 signature and `/usr` vs `/etc` repository audit report.
     #[serde(default)]
     pub repo_audit: Option<RepoAuditReport>,
+    /// Compact Flatpak application/remote counts.
+    #[serde(default)]
+    pub flatpak_summary: Option<FlatpakSummary>,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -364,6 +372,9 @@ pub struct SyncRequest {
     /// Tamper or failed unenrollment events reported by the agent.
     #[serde(default)]
     pub tamper_events: Vec<TamperEvent>,
+    /// Full Flatpak inventory, when collected.
+    #[serde(default)]
+    pub flatpak: Option<FlatpakInventory>,
 }
 
 /// Response returned by the remote Web API containing the latest desired state.
@@ -529,6 +540,7 @@ mod tests {
                 policies: BTreeMap::from([("firewall".to_owned(), "enabled".to_owned())]),
                 packages: vec!["mdm-service".to_owned()],
                 managed_repos: Vec::new(),
+                flatpak: None,
             },
             status: DeviceStatus {
                 os_version: "Fedora Linux 45 (Workstation Edition)".to_owned(),
@@ -546,6 +558,7 @@ mod tests {
                 tamper_events: Vec::new(),
                 reboot_required: false,
                 repo_audit: None,
+                flatpak_summary: None,
             },
         };
 
