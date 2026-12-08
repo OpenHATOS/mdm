@@ -24,8 +24,8 @@ target and scope.
 2. When ready to select, read open issues, milestones, native GitHub
    dependencies, and open PRs. Read a candidate's acceptance criteria and
    blockers before claiming it. Prefer useful, clearly scoped work from the
-   earliest unblocked phase that can be verified with host tests or isolated
-   QEMU/KVM Fedora 45 tests (`just e2e-qemu`). Skip dependency-bot dashboards
+   earliest unblocked phase that can be verified with host unit tests or
+   isolated QEMU/KVM VM tests (`just e2e-qemu`). Skip dependency-bot dashboards
    (e.g., Renovate), issues on hold, and work already owned by another PR.
 3. Mark the selected item **In Progress** (in any linked project or via issue
    tracking). Use the assigned checkout; when working in separate worktrees,
@@ -58,9 +58,12 @@ criteria.
   - Use pure-Rust TLS (`rustls`), never `openssl-sys`, and preserve the
     client/shared (`MIT OR Apache-2.0`) vs server/UI (`AGPL-3.0-or-later`)
     license boundary.
-  - **Never mutate host packages, systemd units, or host networking.** Run all
-    functional Fedora 45 system tests strictly inside isolated QEMU/KVM VMs
-    (`just e2e-qemu`).
+  - **All functional and end-to-end (E2E) tests MUST run strictly inside
+    isolated VMs** (QEMU/KVM via `just e2e-qemu`), **never directly on the dev
+    workstation**. Only pure unit and in-memory tests (`just ci`) run on the
+    host; **never mutate dev workstation packages, systemd units,
+    firewall/nftables, dconf, CA trust stores, WireGuard interfaces, or host
+    networking**.
 - Update affected docs and run the mandatory quality gates:
   - `just ci` (`fmt-check`, `clippy -D warnings`, `doc -D warnings`, `nextest`,
     doctests)

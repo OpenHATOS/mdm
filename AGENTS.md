@@ -27,4 +27,4 @@ bessemer           # rusty-dev maturity gate (configured in bessemer.toml)
 - Never panic (`unwrap`, `expect`, unchecked indexing) on untrusted input in handlers, parsers, or CLI/GUI code.
 - Return RFC 9457 Problem Details (`application/problem+json`) for all `mdm-api` errors; never leak internal SQL or stack errors to clients.
 - Use pure-Rust TLS (`rustls`), never `openssl-sys`.
-- Keep all functional testing strictly inside the isolated QEMU/KVM VMs (`just e2e-qemu`); **never mutate host packages, systemd units, or host networking**.
+- **All functional and end-to-end (E2E) tests MUST run strictly inside isolated VMs** (QEMU/KVM via `just e2e-qemu`), **never directly on the dev workstation**. Only pure unit and in-memory tests (`just ci`) run on the host; **never mutate dev workstation packages, systemd units, firewall/nftables, dconf, CA trust stores, WireGuard interfaces, or host networking**.
