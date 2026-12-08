@@ -50,7 +50,7 @@ thiserror = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 # Cryptography & Encoding
-base64 = "0.22"
+base64 = "0.23"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
