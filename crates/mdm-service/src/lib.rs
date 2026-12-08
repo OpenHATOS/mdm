@@ -18,6 +18,7 @@ pub mod firmware;
 pub mod flatpak;
 pub mod guardrails;
 pub mod identity;
+pub mod logging_time_provider;
 pub mod network_provider;
 pub mod package_remediation;
 pub mod posture_provider;
@@ -272,6 +273,7 @@ impl ServiceState {
         check_engine.register(Arc::new(updates_auto_provider::AutoUpdatesCheckProvider));
         check_engine.register(Arc::new(crypto_provider::CryptoCheckProvider));
         check_engine.register(Arc::new(ssh_provider::SshCheckProvider));
+        check_engine.register(Arc::new(logging_time_provider::LoggingTimeCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
