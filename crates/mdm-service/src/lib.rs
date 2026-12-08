@@ -29,6 +29,7 @@ pub mod secrets;
 pub mod ssh_provider;
 pub mod storage;
 pub mod storage_provider;
+pub mod surface_provider;
 pub mod updates_auto_provider;
 pub mod usb_provider;
 
@@ -274,6 +275,7 @@ impl ServiceState {
         check_engine.register(Arc::new(crypto_provider::CryptoCheckProvider));
         check_engine.register(Arc::new(ssh_provider::SshCheckProvider));
         check_engine.register(Arc::new(logging_time_provider::LoggingTimeCheckProvider));
+        check_engine.register(Arc::new(surface_provider::SurfaceCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
