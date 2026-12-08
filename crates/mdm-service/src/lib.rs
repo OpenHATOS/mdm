@@ -4,12 +4,15 @@
 //! state and read-only Fedora `dnf5`/`rpm` package inventory, and optionally syncs with
 //! a remote `mdm-api` server when configured.
 
+pub mod auth;
 pub mod fedora_packages;
 pub mod reconciler;
+pub mod secrets;
 
+use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
 use axum::{
-    Json, Router,
-    extract::{Query, State},
+    Extension, Json, Router,
+    extract::{ConnectInfo, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
@@ -23,9 +26,12 @@ use mdm_core::{
 use mdm_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome};
 use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
 use reqwest::Client;
+use secrets::{DaemonSecretStore, SystemdCredsSecretStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,8 +41,10 @@ use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::Tra
 /// Configuration for the local MDM service.
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
-    /// Local socket address for CLI/GUI IPC.
+    /// Local TCP fallback address for CLI/GUI IPC (used when `socket_path` is `None`).
     pub bind_addr: SocketAddr,
+    /// Optional Unix domain socket path for local CLI/GUI IPC.
+    pub socket_path: Option<PathBuf>,
     /// Optional remote `mdm-api` base URL.
     pub api_url: Option<String>,
     /// Optional shared enrollment token sent to `mdm-api`.
@@ -63,6 +71,7 @@ impl Default for ServiceConfig {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 47821)),
+            socket_path: None,
             api_url: None,
             enrollment_token: None,
             hostname: "fedora-workstation".to_owned(),
@@ -81,7 +90,6 @@ impl Default for ServiceConfig {
 struct PersistedState {
     device_id: DeviceId,
     api_url: Option<String>,
-    enrollment_token: Option<String>,
     #[serde(default)]
     active_bundle: Option<SignedPolicyBundle>,
     #[serde(default)]
@@ -105,9 +113,11 @@ pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     http: Client,
     state_path: Option<PathBuf>,
+    secret_store: Option<Arc<dyn DaemonSecretStore>>,
     collect_packages: bool,
     policy_keyring: PolicyKeyRing,
     reconciler: Arc<ReconciliationEngine>,
+    authorizer: Arc<dyn LocalAuthorizer>,
 }
 
 impl ServiceState {
@@ -125,6 +135,11 @@ impl ServiceState {
             .build()
             .expect("initialize rustls HTTP client");
 
+        let secret_store: Option<Arc<dyn DaemonSecretStore>> =
+            config.state_path.as_deref().map(|p| {
+                Arc::new(SystemdCredsSecretStore::from_state_path(p)) as Arc<dyn DaemonSecretStore>
+            });
+
         let persisted = config.state_path.as_deref().and_then(load_persisted_state);
 
         let device_id = persisted
@@ -135,10 +150,11 @@ impl ServiceState {
             .clone()
             .or_else(|| persisted.as_ref().and_then(|p| p.api_url.clone()))
             .map(|u| u.trim_end_matches('/').to_owned());
-        let enrollment_token = config
-            .enrollment_token
-            .clone()
-            .or_else(|| persisted.as_ref().and_then(|p| p.enrollment_token.clone()));
+        let enrollment_token = config.enrollment_token.clone().or_else(|| {
+            secret_store
+                .as_ref()
+                .and_then(|s| s.load_enrollment_token().ok().flatten())
+        });
 
         let enrollment = if api_url.is_some() {
             EnrollmentState::Pending
@@ -193,7 +209,7 @@ impl ServiceState {
             inner: Arc::new(RwLock::new(InnerState {
                 device,
                 api_url,
-                enrollment_token,
+                enrollment_token: enrollment_token.clone(),
                 last_sync: None,
                 packages: None,
                 active_bundle,
@@ -201,27 +217,33 @@ impl ServiceState {
             })),
             http,
             state_path: config.state_path.clone(),
+            secret_store,
             collect_packages: config.collect_packages,
             policy_keyring,
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
+            authorizer: Arc::new(PolkitAuthorizer {
+                require_peer_cred: config.socket_path.is_some(),
+            }),
         };
 
         if let Some(path) = &state.state_path {
-            let snapshot = PersistedState {
+            persist_initial_state(
+                path,
+                state.secret_store.as_deref(),
                 device_id,
-                api_url: config.api_url.clone(),
-                enrollment_token: config.enrollment_token.clone(),
-                active_bundle: None,
-                last_policy_sequence: 0,
-            };
-            if !path.exists()
-                && let Err(err) = save_persisted_state(path, &snapshot)
-            {
-                tracing::warn!(%err, path = %path.display(), "unable to persist initial state");
-            }
+                config.api_url.clone(),
+                config.enrollment_token.as_deref(),
+            );
         }
 
         state
+    }
+
+    /// Overrides the [`LocalAuthorizer`] used for mutating IPC endpoints (primarily for tests).
+    #[must_use]
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn LocalAuthorizer>) -> Self {
+        self.authorizer = authorizer;
+        self
     }
 
     /// Evaluates all registered policy reconcilers against the active verified [`DeviceSpec`].
@@ -282,19 +304,52 @@ impl ServiceState {
         let Some(path) = &self.state_path else {
             return;
         };
-        let snapshot = {
+        let (snapshot, token) = {
             let guard = self.inner.read().await;
-            PersistedState {
-                device_id: guard.device.id,
-                api_url: guard.api_url.clone(),
-                enrollment_token: guard.enrollment_token.clone(),
-                active_bundle: guard.active_bundle.clone(),
-                last_policy_sequence: guard.last_policy_sequence,
-            }
+            (
+                PersistedState {
+                    device_id: guard.device.id,
+                    api_url: guard.api_url.clone(),
+                    active_bundle: guard.active_bundle.clone(),
+                    last_policy_sequence: guard.last_policy_sequence,
+                },
+                guard.enrollment_token.clone(),
+            )
         };
         if let Err(err) = save_persisted_state(path, &snapshot) {
             tracing::warn!(%err, path = %path.display(), "failed to persist state");
         }
+        if let Some(store) = &self.secret_store
+            && let Err(err) = store.store_enrollment_token(token.as_deref())
+        {
+            tracing::warn!(%err, "failed to persist enrollment token");
+        }
+    }
+}
+
+fn persist_initial_state(
+    path: &Path,
+    secret_store: Option<&dyn DaemonSecretStore>,
+    device_id: DeviceId,
+    api_url: Option<String>,
+    enrollment_token: Option<&str>,
+) {
+    let snapshot = PersistedState {
+        device_id,
+        api_url,
+        active_bundle: None,
+        last_policy_sequence: 0,
+    };
+    if !path.exists()
+        && let Err(err) = save_persisted_state(path, &snapshot)
+    {
+        tracing::warn!(%err, path = %path.display(), "unable to persist initial state");
+    }
+    if let Some(store) = secret_store
+        && enrollment_token.is_some()
+        && let Err(err) = store.store_enrollment_token(enrollment_token)
+    {
+        tracing::warn!(%err, "unable to persist initial enrollment token");
     }
 }
 
@@ -377,11 +432,37 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     }
 
     let app = build_router(state);
-    tracing::info!(%bind_addr, api_url = ?config.api_url, "starting mdm-serviced");
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    axum::serve(listener, app)
+    #[cfg(unix)]
+    if let Some(socket_path) = config.socket_path {
+        if let Some(parent) = socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if socket_path.exists() {
+            std::fs::remove_file(&socket_path)?;
+        }
+        let listener = tokio::net::UnixListener::bind(&socket_path)?;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666))?;
+        tracing::info!(
+            socket_path = %socket_path.display(),
+            api_url = ?config.api_url,
+            "starting mdm-serviced on Unix domain socket"
+        );
+        return axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<PeerConnectInfo>(),
+        )
         .with_graceful_shutdown(shutdown_signal())
-        .await
+        .await;
+    }
+
+    tracing::info!(%bind_addr, api_url = ?config.api_url, "starting mdm-serviced on TCP");
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<PeerConnectInfo>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
 }
 
 async fn health() -> &'static str {
@@ -413,10 +494,51 @@ async fn get_packages(
     Json(inv)
 }
 
+async fn authorize_mutation(
+    state: &ServiceState,
+    connect_info: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+    action: PolkitAction,
+) -> Result<(), (StatusCode, Json<ProblemDetails>)> {
+    let peer: Option<PeerCredentials> = connect_info.and_then(|Extension(ConnectInfo(ci))| ci.peer);
+    let authorizer = Arc::clone(&state.authorizer);
+    let result = tokio::task::spawn_blocking(move || authorizer.authorize(peer, action))
+        .await
+        .map_err(|err| {
+            tracing::error!(%err, "Polkit authorization worker panicked");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ProblemDetails::new(
+                    "https://openhatos.org/problems/internal",
+                    "Internal Server Error",
+                    StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    "Authorization check failed unexpectedly.",
+                )),
+            )
+        })?;
+
+    result.map_err(|reason| {
+        tracing::warn!(action = action.action_id(), %reason, "unauthorized local IPC request");
+        (
+            StatusCode::FORBIDDEN,
+            Json(ProblemDetails::new(
+                "https://openhatos.org/problems/forbidden",
+                "Forbidden",
+                StatusCode::FORBIDDEN.as_u16(),
+                reason,
+            )),
+        )
+    })
+}
+
 async fn enroll(
     State(state): State<ServiceState>,
+    connect_info: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
     Json(req): Json<EnrollRequest>,
 ) -> impl IntoResponse {
+    if let Err(err_resp) = authorize_mutation(&state, connect_info, PolkitAction::Enroll).await {
+        return err_resp.into_response();
+    }
+
     let trimmed = req.api_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         let problem = ProblemDetails::new(
@@ -447,7 +569,14 @@ async fn enroll(
     (StatusCode::OK, Json(snapshot)).into_response()
 }
 
-async fn trigger_sync(State(state): State<ServiceState>) -> impl IntoResponse {
+async fn trigger_sync(
+    State(state): State<ServiceState>,
+    connect_info: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+) -> impl IntoResponse {
+    if let Err(err_resp) = authorize_mutation(&state, connect_info, PolkitAction::Sync).await {
+        return err_resp.into_response();
+    }
+
     match perform_sync(&state).await {
         Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
         Err((status, problem)) => (status, Json(problem)).into_response(),
@@ -968,5 +1097,101 @@ mod tests {
         assert_eq!(guard.device.status.policy_statuses.len(), 1);
         assert!(guard.device.status.policy_statuses[0].drifted);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_ipc_allows_status_and_enforces_authorizer_on_mutations() {
+        let dir = std::env::temp_dir().join(format!("mdm-uds-test-{}", DeviceId::new()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock_path = dir.join("ipc.sock");
+
+        let state = ServiceState::new(&ServiceConfig {
+            socket_path: Some(sock_path.clone()),
+            ..ServiceConfig::default()
+        })
+        .with_authorizer(Arc::new(auth::DenyAllAuthorizer));
+
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<PeerConnectInfo>(),
+            )
+            .await;
+        });
+
+        let client = mdm_ipc::LocalServiceClient::new(format!("unix://{}", sock_path.display()))
+            .expect("build uds client");
+
+        let status = client.status().await.expect("unprivileged status");
+        assert_eq!(status.device.enrollment, EnrollmentState::Standalone);
+        let packages = client.packages(false).await.expect("unprivileged packages");
+        assert_eq!(packages.summary.installed_count, 0);
+
+        let enroll_err = client
+            .enroll(&EnrollRequest {
+                api_url: "https://mdm.example.com".to_owned(),
+                enrollment_token: Some("tok".to_owned()),
+            })
+            .await
+            .expect_err("deny enroll");
+        assert!(matches!(
+            enroll_err,
+            mdm_ipc::IpcError::ServiceRejected { status: 403, .. }
+        ));
+
+        let sync_err = client.sync().await.expect_err("deny sync");
+        assert!(matches!(
+            sync_err,
+            mdm_ipc::IpcError::ServiceRejected { status: 403, .. }
+        ));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn state_json_never_persists_plaintext_enrollment_token() {
+        let dir = std::env::temp_dir().join(format!("mdm-secret-test-{}", DeviceId::new()));
+        let state_path = dir.join("state.json");
+        let secret = "very-sensitive-enrollment-token";
+
+        let state = ServiceState::new(&ServiceConfig {
+            state_path: Some(state_path.clone()),
+            ..ServiceConfig::default()
+        })
+        .with_authorizer(Arc::new(auth::AllowAllAuthorizer));
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/enroll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"api_url":"https://mdm.example.com","enrollment_token":"{secret}"}}"#
+                    )))
+                    .expect("build enroll"),
+            )
+            .await
+            .expect("call enroll");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let state_json = std::fs::read_to_string(&state_path).expect("read state.json");
+        assert!(!state_json.contains(secret));
+        assert!(!state_json.contains("enrollment_token"));
+
+        let reloaded = ServiceState::new(&ServiceConfig {
+            state_path: Some(state_path),
+            ..ServiceConfig::default()
+        });
+        assert_eq!(
+            reloaded.inner.read().await.enrollment_token.as_deref(),
+            Some(secret)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

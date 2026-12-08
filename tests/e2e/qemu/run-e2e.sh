@@ -315,6 +315,7 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
     "$ROOT_DIR/target/release/mdm-serviced" \
     "$ROOT_DIR/target/release/mdm" \
     "$ROOT_DIR/deploy/systemd/mdm-serviced.service" \
+    "$ROOT_DIR/deploy/polkit/org.openhatos.mdm.policy" \
     fedora@127.0.0.1:/tmp/
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" <<'REMOTE_CLIENT'
@@ -323,6 +324,7 @@ TRUSTED_POLICY_KEYS="$1"
 sudo install -m 0755 /tmp/mdm-serviced /usr/local/bin/mdm-serviced
 sudo install -m 0755 /tmp/mdm /usr/local/bin/mdm
 sudo install -m 0644 /tmp/mdm-serviced.service /etc/systemd/system/mdm-serviced.service
+sudo install -D -m 0644 /tmp/org.openhatos.mdm.policy /usr/share/polkit-1/actions/org.openhatos.mdm.policy
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
 sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null <<EOF
 [Service]
@@ -350,12 +352,12 @@ sudo dnf5 makecache --refresh
 sudo systemctl daemon-reload
 sudo systemctl enable --now mdm-serviced
 for _ in $(seq 1 30); do
-    if [[ "$(curl -fsS http://127.0.0.1:47821/v1/health 2>/dev/null || true)" == "ok" ]]; then
+    if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" == "ok" ]]; then
         break
     fi
     sleep 1
 done
-if [[ "$(curl -fsS http://127.0.0.1:47821/v1/health 2>/dev/null || true)" != "ok" ]]; then
+if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" != "ok" ]]; then
     sudo journalctl -u mdm-serviced --no-pager -n 40
     exit 1
 fi
@@ -363,7 +365,7 @@ REMOTE_CLIENT
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    "MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} mdm enroll --api-url http://10.42.0.10:8080 && mdm sync"
+    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/local/bin/mdm enroll --api-url http://10.42.0.10:8080 && sudo /usr/local/bin/mdm sync"
 
 DEVICES_JSON="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/devices?needs_security_patches=true")"
 DEVICE_ID="$(echo "$DEVICES_JSON" | jq -r '.devices[0].id')"

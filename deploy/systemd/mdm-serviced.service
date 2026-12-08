@@ -6,16 +6,18 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/mdm-serviced
-Environment=MDM_SERVICE_BIND=127.0.0.1:47821
+Environment=MDM_SERVICE_SOCKET=/run/mdm-serviced/ipc.sock
 Environment=MDM_STATE_PATH=/var/lib/mdm-service/state.json
 Environment=MDM_SYNC_INTERVAL_SECS=300
 Environment=RUST_LOG=info
+RuntimeDirectory=mdm-serviced
+RuntimeDirectoryMode=0755
 StateDirectory=mdm-service
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/mdm-service /var/cache/libdnf5
+ReadWritePaths=/var/lib/mdm-service /run/mdm-serviced /var/cache/libdnf5
 ProtectHome=yes
 PrivateTmp=yes
 

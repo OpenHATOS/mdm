@@ -1,13 +1,22 @@
 //! Local IPC protocol types and HTTP client for CLI/GUI <-> `mdm-service` communication.
 
+pub mod secrets;
+
+pub use secrets::*;
+
 use chrono::{DateTime, Utc};
 use mdm_core::{DeviceRecord, EnrollmentState, PackageInventory};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Duration;
 
-/// Default local address where `mdm-service` listens for CLI and GUI requests.
-pub const DEFAULT_SERVICE_URL: &str = "http://127.0.0.1:47821";
+/// Default filesystem path where `mdm-serviced` listens on Unix platforms.
+pub const DEFAULT_SERVICE_SOCKET: &str = "/run/mdm-serviced/ipc.sock";
+
+/// Default local endpoint where `mdm-service` listens for CLI and GUI requests.
+pub const DEFAULT_SERVICE_URL: &str = "unix:///run/mdm-serviced/ipc.sock";
 
 /// Status snapshot returned by the local `mdm-service`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +54,10 @@ pub struct SyncOutcome {
 /// Errors returned by [`LocalServiceClient`].
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
+    /// Endpoint URI or socket path is invalid or unsupported on this platform.
+    #[error("invalid IPC endpoint: {0}")]
+    InvalidEndpoint(String),
+
     /// Failed to construct or execute an HTTP request to the local service.
     #[error("IPC transport error: {0}")]
     Transport(#[from] reqwest::Error),
@@ -67,17 +80,53 @@ pub struct LocalServiceClient {
 }
 
 impl LocalServiceClient {
-    /// Creates a new client targeting `base_url` (e.g., [`DEFAULT_SERVICE_URL`]).
+    /// Creates a new client targeting `endpoint` (a `unix:///path` or `/path` Unix socket,
+    /// or an `http://...` URL for dev/tests).
     ///
     /// # Errors
     ///
-    /// Returns [`IpcError::Transport`] if the underlying HTTP client cannot be constructed.
-    pub fn new(base_url: impl Into<String>) -> Result<Self, IpcError> {
-        let http = Client::builder()
+    /// Returns [`IpcError::InvalidEndpoint`] if the endpoint is empty or unsupported on this
+    /// platform, or [`IpcError::Transport`] if the underlying HTTP client cannot be constructed.
+    pub fn new(endpoint: impl Into<String>) -> Result<Self, IpcError> {
+        let raw = endpoint.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::InvalidEndpoint(
+                "IPC endpoint must not be empty".to_owned(),
+            ));
+        }
+
+        let mut builder = Client::builder()
             .use_rustls_tls()
-            .timeout(Duration::from_secs(10))
-            .build()?;
-        let base_url = base_url.into().trim_end_matches('/').to_owned();
+            .timeout(Duration::from_secs(10));
+
+        let base_url = if let Some(sock_path) = parse_unix_socket_path(trimmed) {
+            if sock_path.is_empty() {
+                return Err(IpcError::InvalidEndpoint(
+                    "Unix socket path must not be empty".to_owned(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                builder = builder.unix_socket(PathBuf::from(sock_path));
+                "http://localhost".to_owned()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock_path;
+                return Err(IpcError::InvalidEndpoint(
+                    "Unix domain sockets are only supported on Unix platforms".to_owned(),
+                ));
+            }
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.trim_end_matches('/').to_owned()
+        } else {
+            return Err(IpcError::InvalidEndpoint(format!(
+                "unsupported IPC endpoint scheme: {trimmed}"
+            )));
+        };
+
+        let http = builder.build()?;
         Ok(Self { base_url, http })
     }
 
@@ -136,6 +185,16 @@ impl LocalServiceClient {
     }
 }
 
+fn parse_unix_socket_path(endpoint: &str) -> Option<&str> {
+    if let Some(rest) = endpoint.strip_prefix("unix://") {
+        Some(rest)
+    } else if endpoint.starts_with('/') {
+        Some(endpoint)
+    } else {
+        None
+    }
+}
+
 async fn parse_json_response<T: for<'de> Deserialize<'de>>(
     resp: reqwest::Response,
 ) -> Result<T, IpcError> {
@@ -159,5 +218,23 @@ mod tests {
         let client =
             LocalServiceClient::new("http://127.0.0.1:47821/").expect("build local IPC client");
         assert_eq!(client.base_url(), "http://127.0.0.1:47821");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_accepts_unix_socket_uri_and_raw_path() {
+        let from_uri = LocalServiceClient::new(DEFAULT_SERVICE_URL).expect("build UDS URI client");
+        assert_eq!(from_uri.base_url(), "http://localhost");
+
+        let from_path =
+            LocalServiceClient::new(DEFAULT_SERVICE_SOCKET).expect("build UDS path client");
+        assert_eq!(from_path.base_url(), "http://localhost");
+    }
+
+    #[test]
+    fn client_rejects_empty_or_invalid_endpoint() {
+        assert!(LocalServiceClient::new("   ").is_err());
+        assert!(LocalServiceClient::new("unix://").is_err());
+        assert!(LocalServiceClient::new("ftp://127.0.0.1:21").is_err());
     }
 }

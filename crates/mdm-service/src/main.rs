@@ -1,6 +1,7 @@
 //! Entry point for `mdm-serviced`.
 
 use mdm_core::TrustedPolicyKey;
+use mdm_ipc::DEFAULT_SERVICE_SOCKET;
 use mdm_service::{ServiceConfig, serve};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -13,6 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let mut config = ServiceConfig {
+        socket_path: Some(PathBuf::from(DEFAULT_SERVICE_SOCKET)),
         collect_packages: true,
         sync_interval_secs: 300,
         reconcile_interval_secs: 60,
@@ -26,6 +28,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Ok(bind) = std::env::var("MDM_SERVICE_BIND") {
         config.bind_addr = bind.parse::<SocketAddr>()?;
+        config.socket_path = None;
+    }
+    if let Ok(sock) = std::env::var("MDM_SERVICE_SOCKET") {
+        let trimmed = sock.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            config.socket_path = None;
+        } else {
+            config.socket_path = Some(PathBuf::from(trimmed));
+        }
     }
     if let Ok(api_url) = std::env::var("MDM_API_URL")
         && !api_url.trim().is_empty()
