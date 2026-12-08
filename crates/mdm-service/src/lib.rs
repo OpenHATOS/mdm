@@ -20,6 +20,7 @@ pub mod repo_audit;
 pub mod secrets;
 pub mod storage;
 pub mod storage_provider;
+pub mod usb_provider;
 
 use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
 use axum::{
@@ -253,6 +254,7 @@ impl ServiceState {
         ));
         check_engine.register(Arc::new(posture_provider::PostureCheckProvider));
         check_engine.register(Arc::new(firewall_provider::FirewallCheckProvider));
+        check_engine.register(Arc::new(usb_provider::UsbCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
