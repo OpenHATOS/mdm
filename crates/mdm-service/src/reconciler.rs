@@ -262,6 +262,7 @@ mod tests {
             managed_repos: Vec::new(),
             flatpak: None,
             require_disk_encryption: false,
+            checks: Vec::new(),
         };
 
         let ctx = ReconcileContext {

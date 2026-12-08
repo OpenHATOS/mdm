@@ -1,6 +1,7 @@
 //! Shared domain models and declarative state types for `OpenHATOS` MDM.
 
 pub mod auth;
+pub mod checks;
 pub mod firmware;
 pub mod flatpak;
 pub mod mtls;
@@ -10,6 +11,7 @@ pub mod repo_audit;
 pub mod storage;
 
 pub use auth::*;
+pub use checks::*;
 pub use firmware::*;
 pub use flatpak::*;
 pub use mtls::*;
@@ -306,6 +308,9 @@ pub struct DeviceSpec {
     /// Whether full-disk encryption (LUKS2/Stratis) is required for `/` and `/home`.
     #[serde(default)]
     pub require_disk_encryption: bool,
+    /// Resolved security check assignments for this device (`RFC-0002`).
+    #[serde(default)]
+    pub checks: Vec<ResolvedCheck>,
 }
 
 /// Observed state reported by a device agent.
@@ -347,6 +352,12 @@ pub struct DeviceStatus {
     /// LUKS2 and Stratis full-disk encryption posture.
     #[serde(default)]
     pub disk_encryption: Option<DiskEncryptionPosture>,
+    /// Per-check evaluation results reported by `mdm-serviced` (`RFC-0002`).
+    #[serde(default)]
+    pub check_results: Vec<CheckResult>,
+    /// Aggregate compliance state computed from active check results.
+    #[serde(default)]
+    pub state: DeviceState,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -560,6 +571,7 @@ mod tests {
                 managed_repos: Vec::new(),
                 flatpak: None,
                 require_disk_encryption: false,
+                checks: Vec::new(),
             },
             status: DeviceStatus {
                 os_version: "Fedora Linux 45 (Workstation Edition)".to_owned(),
@@ -580,6 +592,8 @@ mod tests {
                 flatpak_summary: None,
                 firmware_summary: None,
                 disk_encryption: None,
+                check_results: Vec::new(),
+                state: DeviceState::Unknown,
             },
         };
 

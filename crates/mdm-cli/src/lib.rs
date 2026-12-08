@@ -55,6 +55,19 @@ pub enum Command {
         #[arg(long, env = "MDM_UNENROLL_TOKEN")]
         token: String,
     },
+    /// Inspect RFC-0002 security checks and catalogs.
+    Checks {
+        /// Checks subcommand.
+        #[command(subcommand)]
+        action: ChecksAction,
+    },
+}
+
+/// Subcommands under `mdm checks`.
+#[derive(Debug, Subcommand)]
+pub enum ChecksAction {
+    /// Print the agent's registered check catalog as JSON.
+    Catalog,
 }
 
 /// Errors produced by CLI execution.
@@ -74,6 +87,7 @@ pub enum CliError {
 /// # Errors
 ///
 /// Returns [`CliError`] if the local service is unreachable or returns an error.
+#[expect(clippy::too_many_lines, reason = "Top-level CLI command dispatch")]
 pub async fn run(cli: Cli) -> Result<String, CliError> {
     let client = LocalServiceClient::new(cli.service_url)?;
 
@@ -171,6 +185,12 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 ))
             }
         }
+        Command::Checks { action } => match action {
+            ChecksAction::Catalog => {
+                let catalog = client.checks_catalog().await?;
+                Ok(serde_json::to_string_pretty(&catalog)?)
+            }
+        },
     }
 }
 

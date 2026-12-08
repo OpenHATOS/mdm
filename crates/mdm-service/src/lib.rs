@@ -5,6 +5,7 @@
 //! a remote `mdm-api` server when configured.
 
 pub mod auth;
+pub mod checks;
 pub mod fedora_packages;
 pub mod firmware;
 pub mod flatpak;
@@ -26,11 +27,12 @@ use axum::{
 use chrono::{DateTime, Utc};
 use identity::DeviceIdentityStore;
 use mdm_core::{
-    CertRenewRequest, CertRenewResponse, ClientCertBundle, CsrEnrollRequest, CsrEnrollResponse,
-    DeviceId, DeviceIdentityKey, DeviceRecord, DeviceSpec, DeviceStatus, EnrollmentState,
-    FirmwareInventory, FlatpakInventory, FormFactor, PackageInventory, PackageSummary, Platform,
-    PolicyKeyRing, ProblemDetails, SignedPolicyBundle, SyncRequest, SyncResponse, TamperEvent,
-    TamperEventKind, TrustedPolicyKey, UnenrollVerifyRequest,
+    CertRenewRequest, CertRenewResponse, CheckDefinition, ClientCertBundle, CsrEnrollRequest,
+    CsrEnrollResponse, DeviceId, DeviceIdentityKey, DeviceRecord, DeviceSpec, DeviceState,
+    DeviceStatus, EnrollmentState, FirmwareInventory, FlatpakInventory, FormFactor,
+    PackageInventory, PackageSummary, Platform, PolicyKeyRing, ProblemDetails, SignedPolicyBundle,
+    SyncRequest, SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey,
+    UnenrollVerifyRequest, compute_device_state,
 };
 use mdm_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome, UnenrollOutcome, UnenrollRequest};
 use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
@@ -135,6 +137,7 @@ pub struct ServiceState {
     apply_package_remediation: bool,
     policy_keyring: PolicyKeyRing,
     reconciler: Arc<ReconciliationEngine>,
+    check_engine: Arc<checks::CheckEngine>,
     authorizer: Arc<dyn LocalAuthorizer>,
 }
 
@@ -146,6 +149,10 @@ impl ServiceState {
     ///
     /// Panics only if the `rustls` TLS backend fails to initialize.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Initializes HTTP client, identity keys, cached bundle, reconciler, and check engine"
+    )]
     pub fn new(config: &ServiceConfig) -> Self {
         let http = Client::builder()
             .use_rustls_tls()
@@ -215,6 +222,8 @@ impl ServiceState {
                 flatpak_summary: None,
                 firmware_summary: None,
                 disk_encryption: None,
+                check_results: Vec::new(),
+                state: DeviceState::Unknown,
             },
         };
 
@@ -240,6 +249,7 @@ impl ServiceState {
             apply_package_remediation: config.apply_package_remediation,
             policy_keyring,
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
+            check_engine: Arc::new(checks::CheckEngine::default()),
             authorizer: Arc::new(PolkitAuthorizer {
                 require_peer_cred: config.socket_path.is_some(),
             }),
@@ -262,6 +272,13 @@ impl ServiceState {
     #[must_use]
     pub fn with_authorizer(mut self, authorizer: Arc<dyn LocalAuthorizer>) -> Self {
         self.authorizer = authorizer;
+        self
+    }
+
+    /// Overrides the [`checks::CheckEngine`] used by the evaluation loop.
+    #[must_use]
+    pub fn with_check_engine(mut self, engine: checks::CheckEngine) -> Self {
+        self.check_engine = Arc::new(engine);
         self
     }
 
@@ -301,6 +318,12 @@ impl ServiceState {
         };
 
         let report = self.reconciler.reconcile(&spec, &ctx);
+        let check_ctx = checks::CheckContext::system(ctx.facts.clone());
+        let check_results = self
+            .check_engine
+            .evaluate_all(&spec.checks, &check_ctx)
+            .await;
+        let check_state = compute_device_state(&check_results);
 
         let mut guard = self.inner.write().await;
         guard
@@ -308,6 +331,8 @@ impl ServiceState {
             .status
             .policy_statuses
             .clone_from(&report.statuses);
+        guard.device.status.check_results = check_results;
+        guard.device.status.state = check_state;
         guard.device.status.compliant = report.all_converged
             && guard.device.status.package_summary.security_updates_count == 0
             && guard
@@ -558,6 +583,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/packages", get(get_packages))
         .route("/v1/flatpaks", get(get_flatpaks))
         .route("/v1/firmware", get(get_firmware))
+        .route("/v1/checks/catalog", get(get_checks_catalog))
         .route("/v1/enroll", post(enroll))
         .route("/v1/sync", post(trigger_sync))
         .route("/v1/unenroll", post(unenroll))
@@ -690,6 +716,10 @@ async fn get_firmware(State(state): State<ServiceState>) -> Json<FirmwareInvento
         .clone()
         .unwrap_or_else(|| FirmwareInventory::from_parts(Utc::now(), None, Vec::new()));
     Json(inv)
+}
+
+async fn get_checks_catalog(State(state): State<ServiceState>) -> Json<Vec<CheckDefinition>> {
+    Json(state.check_engine.catalog().to_vec())
 }
 
 async fn authorize_mutation(
@@ -1335,6 +1365,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests tampered bundle, replayed sequence, and state persistence"
+    )]
     async fn rejects_tampered_and_replayed_bundles_and_preserves_active_spec() {
         let signing_key = mdm_core::PolicySigningKey::generate("k1").expect("generate key");
         let temp_dir = std::env::temp_dir().join(format!("mdm-svc-test-{}", DeviceId::new()));
@@ -1354,6 +1388,7 @@ mod tests {
             managed_repos: Vec::new(),
             flatpak: None,
             require_disk_encryption: false,
+            checks: Vec::new(),
         };
         let valid_bundle = sign_test_bundle(&signing_key, device_id, 2, valid_spec.clone());
 
@@ -1371,6 +1406,7 @@ mod tests {
                 managed_repos: Vec::new(),
                 flatpak: None,
                 require_disk_encryption: false,
+                checks: Vec::new(),
             },
         );
 
@@ -1468,6 +1504,7 @@ mod tests {
             managed_repos: Vec::new(),
             flatpak: None,
             require_disk_encryption: false,
+            checks: Vec::new(),
         };
         let bundle = signing_key
             .sign(&mdm_core::PolicyBundlePayload {
@@ -1858,5 +1895,86 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconcile_now_runs_check_providers_and_serves_catalog() {
+        struct StubProvider;
+        impl checks::CheckProvider for StubProvider {
+            fn definitions(&self) -> Vec<CheckDefinition> {
+                vec![mdm_core::CheckDefinition {
+                    id: mdm_core::CheckId::parse("stub.check").expect("id"),
+                    title: "Stub Check".to_owned(),
+                    description: "Stub".to_owned(),
+                    area: "stub".to_owned(),
+                    severity: mdm_core::Severity::Medium,
+                    default_mode: mdm_core::CheckMode::Report,
+                    remediation_kind: mdm_core::RemediationKind::Manual,
+                    remediation_hint: "Fix manually".to_owned(),
+                    requires_confirmation: false,
+                    reboot_required: false,
+                    params: Vec::new(),
+                    references: Vec::new(),
+                }]
+            }
+
+            fn evaluate<'a>(
+                &'a self,
+                check_id: &'a mdm_core::CheckId,
+                _params: &'a BTreeMap<String, mdm_core::ParamValue>,
+                ctx: &'a checks::CheckContext,
+            ) -> checks::CheckFuture<'a, Result<mdm_core::CheckResult, String>> {
+                Box::pin(async move {
+                    Ok(mdm_core::CheckResult {
+                        check_id: check_id.clone(),
+                        status: mdm_core::CheckStatus::Fail,
+                        mode: mdm_core::CheckMode::Report,
+                        enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                        summary: "drifted".to_owned(),
+                        details: None,
+                        remediation_hint: None,
+                        evaluated_at: ctx.now(),
+                        duration_ms: 0,
+                    })
+                })
+            }
+        }
+
+        let mut engine = checks::CheckEngine::default();
+        engine.register(Arc::new(StubProvider));
+        let state = ServiceState::new(&ServiceConfig::default()).with_check_engine(engine);
+        {
+            let mut guard = state.inner.write().await;
+            guard.device.spec.checks.push(mdm_core::ResolvedCheck {
+                check_id: mdm_core::CheckId::parse("stub.check").expect("id"),
+                mode: mdm_core::CheckMode::Report,
+                params: BTreeMap::new(),
+            });
+        }
+
+        let _ = state.reconcile_now().await;
+        {
+            let guard = state.inner.read().await;
+            assert_eq!(guard.device.status.check_results.len(), 1);
+            assert_eq!(guard.device.status.state, DeviceState::Drifted);
+        }
+
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/checks/catalog")
+                    .body(axum::body::Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .expect("bytes");
+        let defs: Vec<CheckDefinition> = serde_json::from_slice(&bytes).expect("catalog json");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].id.as_str(), "stub.check");
     }
 }
