@@ -6,6 +6,7 @@
 
 pub mod accounts_provider;
 pub mod auth;
+pub mod backup_provider;
 pub mod browser_provider;
 pub mod checks;
 pub mod crypto_provider;
@@ -276,6 +277,7 @@ impl ServiceState {
         check_engine.register(Arc::new(ssh_provider::SshCheckProvider));
         check_engine.register(Arc::new(logging_time_provider::LoggingTimeCheckProvider));
         check_engine.register(Arc::new(surface_provider::SurfaceCheckProvider));
+        check_engine.register(Arc::new(backup_provider::BackupCheckProvider));
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
