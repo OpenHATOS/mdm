@@ -6,7 +6,8 @@
 use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Element, Length, Task};
 use mdm_ipc::{
-    DEFAULT_SERVICE_URL, EnrollRequest, LocalServiceClient, LocalServiceStatus, SyncOutcome,
+    DEFAULT_SERVICE_URL, EnrollRequest, LocalChecksResponse, LocalServiceClient,
+    LocalServiceStatus, SyncOutcome, mdm_core,
 };
 
 /// Top-level GUI state model.
@@ -15,6 +16,7 @@ pub struct App {
     service_url: String,
     api_url_input: String,
     status: Option<LocalServiceStatus>,
+    health: Option<LocalChecksResponse>,
     banner: String,
     busy: bool,
 }
@@ -26,6 +28,10 @@ pub enum Message {
     RefreshStatus,
     /// Status fetch completed.
     StatusLoaded(Result<Box<LocalServiceStatus>, String>),
+    /// Cached device health checks loaded.
+    ChecksLoaded(Result<Box<LocalChecksResponse>, String>),
+    /// User clicked "Re-run Checks".
+    RunChecks,
     /// User edited the remote API URL field.
     ApiUrlChanged(String),
     /// Submit enrollment with the entered API URL.
@@ -43,10 +49,14 @@ impl App {
             service_url: service_url.clone(),
             api_url_input: String::new(),
             status: None,
+            health: None,
             banner: "Connecting to local mdm-serviced...".to_owned(),
             busy: true,
         };
-        let task = Task::perform(fetch_status(service_url), Message::StatusLoaded);
+        let task = Task::batch([
+            Task::perform(fetch_status(service_url.clone()), Message::StatusLoaded),
+            Task::perform(fetch_checks(service_url), Message::ChecksLoaded),
+        ]);
         (app, task)
     }
 
@@ -62,10 +72,34 @@ impl App {
             Message::RefreshStatus => {
                 self.busy = true;
                 "Refreshing status...".clone_into(&mut self.banner);
-                Task::perform(
-                    fetch_status(self.service_url.clone()),
-                    Message::StatusLoaded,
-                )
+                Task::batch([
+                    Task::perform(
+                        fetch_status(self.service_url.clone()),
+                        Message::StatusLoaded,
+                    ),
+                    Task::perform(
+                        fetch_checks(self.service_url.clone()),
+                        Message::ChecksLoaded,
+                    ),
+                ])
+            }
+            Message::ChecksLoaded(Ok(health)) => {
+                self.busy = false;
+                if let Some(alert) = critical_high_failing_alert(&health) {
+                    self.banner = alert;
+                }
+                self.health = Some(*health);
+                Task::none()
+            }
+            Message::ChecksLoaded(Err(err)) => {
+                self.busy = false;
+                self.banner = format!("Checks unavailable: {err}");
+                Task::none()
+            }
+            Message::RunChecks => {
+                self.busy = true;
+                "Re-evaluating local security checks...".clone_into(&mut self.banner);
+                Task::perform(run_checks(self.service_url.clone()), Message::ChecksLoaded)
             }
             Message::StatusLoaded(Ok(status)) => {
                 self.busy = false;
@@ -151,14 +185,41 @@ impl App {
                 .width(Length::Fill),
             button("Enroll").on_press(Message::Enroll),
             button("Sync").on_press(Message::SyncNow),
+            button("Re-run Checks").on_press(Message::RunChecks),
             button("Refresh").on_press(Message::RefreshStatus),
         ]
         .spacing(8);
+
+        let health_summary = if let Some(h) = &self.health {
+            let mut items = column![text(format!(
+                "Device Health: {:?} (Score: {}%, {} check(s))",
+                h.state,
+                h.score,
+                h.results.len()
+            ))]
+            .spacing(4);
+            let mut sorted = h.results.clone();
+            sorted.sort_by_key(|r| u8::from(r.status == mdm_core::CheckStatus::Pass));
+            for res in sorted.into_iter().take(6) {
+                let fix = res
+                    .remediation_hint
+                    .as_deref()
+                    .map_or(String::new(), |hint| format!(" — Fix: {hint}"));
+                items = items.push(text(format!(
+                    "[{:?}] {}: {}{fix}",
+                    res.status, res.check_id, res.summary
+                )));
+            }
+            items
+        } else {
+            column![text("Device Health: loading cached checks...")]
+        };
 
         let content = column![
             text("OpenHATOS MDM").size(24),
             text(&self.banner),
             device_summary,
+            health_summary,
             controls,
         ]
         .spacing(16)
@@ -206,6 +267,52 @@ async fn sync_device(service_url: String) -> Result<SyncOutcome, String> {
     client.sync().await.map_err(|e| e.to_string())
 }
 
+async fn fetch_checks(service_url: String) -> Result<Box<LocalChecksResponse>, String> {
+    let client = LocalServiceClient::new(service_url).map_err(|e| e.to_string())?;
+    client
+        .checks_results()
+        .await
+        .map(Box::new)
+        .map_err(|e| e.to_string())
+}
+
+async fn run_checks(service_url: String) -> Result<Box<LocalChecksResponse>, String> {
+    let client = LocalServiceClient::new(service_url).map_err(|e| e.to_string())?;
+    client
+        .checks_run()
+        .await
+        .map(Box::new)
+        .map_err(|e| e.to_string())
+}
+
+/// Returns an alert banner if any Critical or High severity check is currently failing.
+#[must_use]
+pub fn critical_high_failing_alert(health: &LocalChecksResponse) -> Option<String> {
+    let failing: Vec<String> = health
+        .results
+        .iter()
+        .filter(|r| r.status == mdm_core::CheckStatus::Fail)
+        .filter(|r| {
+            health.catalog.iter().any(|d| {
+                d.id == r.check_id
+                    && matches!(
+                        d.severity,
+                        mdm_core::Severity::Critical | mdm_core::Severity::High
+                    )
+            })
+        })
+        .map(|r| r.check_id.as_str().to_owned())
+        .collect();
+    if failing.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "ALERT: High/Critical security checks failing: {}",
+            failing.join(", ")
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +323,7 @@ mod tests {
             service_url: DEFAULT_SERVICE_URL.to_owned(),
             api_url_input: String::new(),
             status: None,
+            health: None,
             banner: String::new(),
             busy: false,
         };
@@ -232,6 +340,7 @@ mod tests {
             service_url: DEFAULT_SERVICE_URL.to_owned(),
             api_url_input: String::new(),
             status: None,
+            health: None,
             banner: String::new(),
             busy: true,
         };

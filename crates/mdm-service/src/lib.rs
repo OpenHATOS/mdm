@@ -664,6 +664,8 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/packages", get(get_packages))
         .route("/v1/flatpaks", get(get_flatpaks))
         .route("/v1/firmware", get(get_firmware))
+        .route("/v1/checks", get(get_local_checks))
+        .route("/v1/checks/run", post(run_local_checks))
         .route("/v1/checks/catalog", get(get_checks_catalog))
         .route("/v1/enroll", post(enroll))
         .route("/v1/sync", post(trigger_sync))
@@ -801,6 +803,41 @@ async fn get_firmware(State(state): State<ServiceState>) -> Json<FirmwareInvento
 
 async fn get_checks_catalog(State(state): State<ServiceState>) -> Json<Vec<CheckDefinition>> {
     Json(state.check_engine.catalog().to_vec())
+}
+
+async fn build_local_checks_response(state: &ServiceState) -> mdm_ipc::LocalChecksResponse {
+    let catalog = state.check_engine.catalog().to_vec();
+    let severities: BTreeMap<mdm_core::CheckId, mdm_core::Severity> =
+        catalog.iter().map(|d| (d.id.clone(), d.severity)).collect();
+    let guard = state.inner.read().await;
+    let results = guard.device.status.check_results.clone();
+    let (computed_state, score) = mdm_core::compute_device_compliance(
+        &results,
+        &severities,
+        &std::collections::BTreeSet::new(),
+        guard.device.status.last_seen,
+        Utc::now(),
+        7,
+    );
+    mdm_ipc::LocalChecksResponse {
+        state: computed_state,
+        score,
+        results,
+        catalog,
+    }
+}
+
+async fn get_local_checks(State(state): State<ServiceState>) -> Json<mdm_ipc::LocalChecksResponse> {
+    Json(build_local_checks_response(&state).await)
+}
+
+async fn run_local_checks(
+    State(state): State<ServiceState>,
+    connect_info: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+) -> Result<Json<mdm_ipc::LocalChecksResponse>, (StatusCode, Json<ProblemDetails>)> {
+    authorize_mutation(&state, connect_info, PolkitAction::ChecksRun).await?;
+    let _ = state.reconcile_now().await;
+    Ok(Json(build_local_checks_response(&state).await))
 }
 
 async fn authorize_mutation(
@@ -2108,5 +2145,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn local_checks_read_works_offline_and_run_triggers_evaluation() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let app = build_router(state);
+
+        let read_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/checks")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(read_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(read_resp.into_body(), 1024 * 64)
+            .await
+            .expect("bytes");
+        let checks: mdm_ipc::LocalChecksResponse = serde_json::from_slice(&bytes).expect("json");
+        assert_ne!(checks.catalog.len(), 0);
+
+        let run_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/checks/run")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(run_resp.status(), StatusCode::OK);
     }
 }

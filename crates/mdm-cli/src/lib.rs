@@ -41,11 +41,14 @@ pub enum Command {
     Flatpaks,
     /// Display hardware firmware inventory, pending LVFS updates, and HSI level.
     Firmware,
-    /// Configure the local service to enroll with a remote `mdm-api` server.
+    /// Configure the local service to enroll with a remote `mdm-api` server using an enrollment code or `--api-url`.
     Enroll {
+        /// Compact enrollment code (`mdm-enroll:...`) generated from the admin console.
+        #[arg(value_name = "CODE")]
+        code: Option<String>,
         /// Base URL of the remote `mdm-api` server.
         #[arg(long)]
-        api_url: String,
+        api_url: Option<String>,
     },
     /// Trigger an immediate sync with the configured remote `mdm-api` server.
     Sync,
@@ -55,17 +58,26 @@ pub enum Command {
         #[arg(long, env = "MDM_UNENROLL_TOKEN")]
         token: String,
     },
-    /// Inspect RFC-0002 security checks and catalogs.
+    /// Inspect RFC-0002 security checks, fix steps, and catalog (works offline from cache).
     Checks {
-        /// Checks subcommand.
+        /// Optional checks subcommand (defaults to listing checks with failing first).
         #[command(subcommand)]
-        action: ChecksAction,
+        action: Option<ChecksAction>,
     },
 }
 
 /// Subcommands under `mdm checks`.
 #[derive(Debug, Subcommand)]
 pub enum ChecksAction {
+    /// List cached check results (failing checks first) with severity and mode.
+    List,
+    /// Show why a check matters, observed status, and fix steps.
+    Show {
+        /// Check identifier (e.g., `disk.root_encrypted`).
+        id: String,
+    },
+    /// Trigger immediate local check re-evaluation and print updated results.
+    Run,
     /// Print the agent's registered check catalog as JSON.
     Catalog,
 }
@@ -77,6 +89,10 @@ pub enum CliError {
     #[error(transparent)]
     Ipc(#[from] mdm_ipc::IpcError),
 
+    /// Invalid enrollment code or arguments.
+    #[error("{0}")]
+    InvalidArgs(String),
+
     /// Failed to serialize JSON output.
     #[error("failed to format JSON output: {0}")]
     Json(#[from] serde_json::Error),
@@ -87,6 +103,10 @@ pub enum CliError {
 /// # Errors
 ///
 /// Returns [`CliError`] if the local service is unreachable or returns an error.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Top-level CLI command dispatcher covering status, inventory, enroll, sync, and checks"
+)]
 pub async fn run(cli: Cli) -> Result<String, CliError> {
     let client = LocalServiceClient::new(cli.service_url)?;
 
@@ -123,18 +143,30 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(format_firmware_output(&inv))
             }
         }
-        Command::Enroll { api_url } => {
-            // Read optional enrollment token from env or oo7 Secret Service rather than CLI args
-            // to avoid leaking secrets in process listings.
-            let enrollment_token = std::env::var("MDM_ENROLLMENT_TOKEN").ok().or_else(|| {
-                Oo7SecretServiceStore
-                    .get_secret("enrollment_token")
-                    .ok()
-                    .flatten()
-            });
+        Command::Enroll { code, api_url } => {
+            let (resolved_url, enrollment_token) = if let Some(raw_code) = code {
+                let bundle = mdm_core::EnrollmentCodeBundle::decode_compact(&raw_code)
+                    .map_err(CliError::InvalidArgs)?;
+                (bundle.api_url, Some(bundle.token))
+            } else {
+                let url = api_url.ok_or_else(|| {
+                    CliError::InvalidArgs(
+                        "provide either a compact enrollment <code> or --api-url <URL>".to_owned(),
+                    )
+                })?;
+                // Read optional enrollment token from env or oo7 Secret Service rather than CLI args
+                // to avoid leaking secrets in process listings.
+                let tok = std::env::var("MDM_ENROLLMENT_TOKEN").ok().or_else(|| {
+                    Oo7SecretServiceStore
+                        .get_secret("enrollment_token")
+                        .ok()
+                        .flatten()
+                });
+                (url, tok)
+            };
             let status = client
                 .enroll(&EnrollRequest {
-                    api_url,
+                    api_url: resolved_url,
                     enrollment_token,
                 })
                 .await?;
@@ -170,13 +202,107 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 ))
             }
         }
-        Command::Checks { action } => match action {
+        Command::Checks { action } => match action.unwrap_or(ChecksAction::List) {
+            ChecksAction::List => {
+                let checks = client.checks_results().await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&checks)?)
+                } else {
+                    Ok(format_checks_list(&checks))
+                }
+            }
+            ChecksAction::Show { id } => {
+                let checks = client.checks_results().await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&checks)?)
+                } else {
+                    format_check_detail(&checks, &id)
+                }
+            }
+            ChecksAction::Run => {
+                let checks = client.checks_run().await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&checks)?)
+                } else {
+                    Ok(format_checks_list(&checks))
+                }
+            }
             ChecksAction::Catalog => {
                 let catalog = client.checks_catalog().await?;
                 Ok(serde_json::to_string_pretty(&catalog)?)
             }
         },
     }
+}
+
+/// Formats local check results with failing checks sorted first.
+#[must_use]
+pub fn format_checks_list(checks: &mdm_ipc::LocalChecksResponse) -> String {
+    let mut out = format!(
+        "Device Health: {:?} (score {}%)\n",
+        checks.state, checks.score
+    );
+    let mut sorted = checks.results.clone();
+    sorted.sort_by_key(|r| match r.status {
+        mdm_core::CheckStatus::Fail => 0_u8,
+        mdm_core::CheckStatus::Error | mdm_core::CheckStatus::Unknown => 1,
+        mdm_core::CheckStatus::Pass => 2,
+        mdm_core::CheckStatus::NotApplicable => 3,
+    });
+    for r in sorted {
+        let sev = checks
+            .catalog
+            .iter()
+            .find(|d| d.id == r.check_id)
+            .map_or("medium", |d| match d.severity {
+                mdm_core::Severity::Critical => "critical",
+                mdm_core::Severity::High => "high",
+                mdm_core::Severity::Medium => "medium",
+                mdm_core::Severity::Low => "low",
+            });
+        let _ = writeln!(
+            out,
+            "  [{:?}] {} (severity={sev}, mode={:?}) — {}",
+            r.status, r.check_id, r.mode, r.summary
+        );
+    }
+    out
+}
+
+/// Formats detailed explanation and fix steps for a single check ID.
+///
+/// # Errors
+///
+/// Returns [`CliError::InvalidArgs`] if `check_id` is not present in local results or catalog.
+pub fn format_check_detail(
+    checks: &mdm_ipc::LocalChecksResponse,
+    check_id: &str,
+) -> Result<String, CliError> {
+    let def = checks.catalog.iter().find(|d| d.id.as_str() == check_id);
+    let res = checks
+        .results
+        .iter()
+        .find(|r| r.check_id.as_str() == check_id);
+    if def.is_none() && res.is_none() {
+        return Err(CliError::InvalidArgs(format!("unknown check '{check_id}'")));
+    }
+    let mut out = String::new();
+    if let Some(d) = def {
+        let _ = writeln!(out, "{} ({})", d.title, d.id);
+        let _ = writeln!(out, "Why it matters: {}", d.description);
+    } else {
+        let _ = writeln!(out, "{check_id}");
+    }
+    if let Some(r) = res {
+        let _ = writeln!(out, "Status: {:?} (mode={:?})", r.status, r.mode);
+        let _ = writeln!(out, "Observed: {}", r.summary);
+        if let Some(ref hint) = r.remediation_hint {
+            let _ = writeln!(out, "How to fix: {hint}");
+        }
+    } else if let Some(d) = def {
+        let _ = writeln!(out, "How to fix: {}", d.remediation_hint);
+    }
+    Ok(out)
 }
 
 fn format_packages_output(inv: &mdm_core::PackageInventory) -> String {
@@ -317,7 +443,9 @@ mod tests {
         let cli = Cli::try_parse_from(["mdm", "enroll", "--api-url", "https://mdm.example.com"])
             .expect("parse enroll");
         match cli.command {
-            Command::Enroll { api_url } => assert_eq!(api_url, "https://mdm.example.com"),
+            Command::Enroll { api_url, .. } => {
+                assert_eq!(api_url.as_deref(), Some("https://mdm.example.com"));
+            }
             _ => panic!("expected enroll command"),
         }
     }
@@ -330,5 +458,63 @@ mod tests {
             Command::Unenroll { token } => assert_eq!(token, "tok-123"),
             _ => panic!("expected unenroll command"),
         }
+    }
+
+    #[test]
+    fn formats_checks_with_failing_first_and_shows_fix_steps() {
+        let now = std::time::SystemTime::now().into();
+        let pass_id = mdm_core::CheckId::parse("firewall.enabled").expect("id");
+        let fail_id = mdm_core::CheckId::parse("boot.secure_boot").expect("id");
+        let resp = mdm_ipc::LocalChecksResponse {
+            state: mdm_core::DeviceState::NonCompliant,
+            score: 50,
+            results: vec![
+                mdm_core::CheckResult {
+                    check_id: pass_id.clone(),
+                    status: mdm_core::CheckStatus::Pass,
+                    mode: mdm_core::CheckMode::Enforce,
+                    enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                    summary: "firewalld active".to_owned(),
+                    details: None,
+                    remediation_hint: None,
+                    evaluated_at: now,
+                    duration_ms: 2,
+                },
+                mdm_core::CheckResult {
+                    check_id: fail_id.clone(),
+                    status: mdm_core::CheckStatus::Fail,
+                    mode: mdm_core::CheckMode::Enforce,
+                    enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                    summary: "Secure Boot disabled".to_owned(),
+                    details: None,
+                    remediation_hint: Some("Enable Secure Boot in UEFI setup".to_owned()),
+                    evaluated_at: now,
+                    duration_ms: 3,
+                },
+            ],
+            catalog: vec![mdm_core::CheckDefinition {
+                id: fail_id,
+                title: "Secure Boot".to_owned(),
+                description: "Verifies firmware boot integrity".to_owned(),
+                area: "boot".to_owned(),
+                severity: mdm_core::Severity::High,
+                default_mode: mdm_core::CheckMode::Enforce,
+                remediation_kind: mdm_core::RemediationKind::Manual,
+                remediation_hint: "Enable Secure Boot in UEFI setup".to_owned(),
+                requires_confirmation: false,
+                reboot_required: false,
+                params: vec![],
+                references: vec![],
+            }],
+        };
+
+        let list = format_checks_list(&resp);
+        let fail_pos = list.find("boot.secure_boot").expect("fail present");
+        let pass_pos = list.find("firewall.enabled").expect("pass present");
+        assert!(fail_pos < pass_pos, "failing check must appear first");
+
+        let detail = format_check_detail(&resp, "boot.secure_boot").expect("detail");
+        assert!(detail.contains("Verifies firmware boot integrity"));
+        assert!(detail.contains("Enable Secure Boot in UEFI setup"));
     }
 }

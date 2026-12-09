@@ -35,4 +35,34 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
+
+  <action id="org.openhatos.mdm.checks.read">
+    <description>Read cached local security check results and fix steps</description>
+    <message>Read local OpenHATOS MDM device health and check results.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.mdm.checks.run">
+    <description>Trigger local security check re-evaluation</description>
+    <message>Re-run local OpenHATOS MDM security checks.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.mdm.checks.confirm">
+    <description>Confirm automatic enforcement changes on this workstation</description>
+    <message>Administrator authentication is required to confirm check enforcement.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

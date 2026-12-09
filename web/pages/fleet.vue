@@ -16,6 +16,9 @@ const {
   createAlertChannel,
   testAlertChannel,
   getInsuranceQuestionnaire,
+  listEnrollmentCodes,
+  createEnrollmentCode,
+  revokeEnrollmentCode,
   listPacks,
 } = useMdmApi()
 
@@ -25,7 +28,13 @@ const { data: auditEvents, refresh: refreshAudit } = await useAsyncData('fleet-a
 const { data: exceptions, refresh: refreshExceptions } = await useAsyncData('fleet-exceptions', listExceptions)
 const { data: alertChannels, refresh: refreshAlerts } = await useAsyncData('fleet-alerts', listAlertChannels)
 const { data: questionnaire } = await useAsyncData('fleet-questionnaire', getInsuranceQuestionnaire)
+const { data: enrollmentCodes, refresh: refreshCodes } = await useAsyncData('fleet-enroll-codes', listEnrollmentCodes)
 const { data: packs } = await useAsyncData('fleet-packs', listPacks)
+
+const latestCompactCode = ref('')
+const enrollMaxUses = ref(1)
+const enrollHours = ref(24)
+const enrollPack = ref('recommended')
 
 const alertName = ref('')
 const alertKind = ref<AlertChannelKind>('ntfy')
@@ -127,6 +136,24 @@ async function onCreateAlertChannel() {
 async function onTestAlertChannel(id: string) {
   await testAlertChannel(id)
   statusMessage.value = 'Test alert dispatched.'
+}
+
+async function onCreateEnrollmentCode() {
+  const created = await createEnrollmentCode({
+    max_uses: enrollMaxUses.value,
+    expires_in_hours: enrollHours.value,
+    default_pack_id: enrollPack.value || null,
+    api_url: baseUrl,
+  })
+  latestCompactCode.value = created.compact_code || ''
+  statusMessage.value = 'Enrollment code created.'
+  await Promise.all([refreshCodes(), refreshAudit()])
+}
+
+async function onRevokeEnrollmentCode(id: string) {
+  await revokeEnrollmentCode(id)
+  statusMessage.value = 'Enrollment code revoked.'
+  await Promise.all([refreshCodes(), refreshAudit()])
 }
 </script>
 
@@ -230,6 +257,29 @@ async function onTestAlertChannel(id: string) {
         </li>
       </ul>
       <p v-else>No alert channels configured.</p>
+    </div>
+
+    <div class="card" style="margin-bottom: 1.5rem;">
+      <h2>Guided Device Enrollment Codes</h2>
+      <form class="inline-form" @submit.prevent="onCreateEnrollmentCode">
+        <input v-model.number="enrollMaxUses" type="number" min="1" max="100" title="Max uses">
+        <input v-model.number="enrollHours" type="number" min="1" max="720" title="Expires (hours)">
+        <select v-model="enrollPack">
+          <option v-for="p in packs || []" :key="p.id" :value="p.id">
+            Default: {{ p.name }}
+          </option>
+        </select>
+        <button type="submit">Generate Enrollment Code</button>
+      </form>
+      <p v-if="latestCompactCode">
+        Run on Fedora workstation: <code>sudo dnf install openhatos-mdm && mdm enroll {{ latestCompactCode }}</code>
+      </p>
+      <ul v-if="enrollmentCodes?.length">
+        <li v-for="c in enrollmentCodes" :key="c.code_id">
+          <code>{{ c.code_id }}</code> — {{ c.used_count }}/{{ c.max_uses }} uses (expires {{ c.expires_at }})
+          <button v-if="!c.revoked_at" type="button" @click="onRevokeEnrollmentCode(c.code_id)">Revoke</button>
+        </li>
+      </ul>
     </div>
 
     <div class="card" style="margin-bottom: 1.5rem;">

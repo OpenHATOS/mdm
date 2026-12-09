@@ -6,8 +6,10 @@
 
 pub mod admin_auth;
 mod alerts;
+pub mod backup;
 mod checks_store;
 mod commands;
+mod enrollment;
 mod exceptions;
 mod fleet;
 mod isolation;
@@ -135,6 +137,7 @@ struct MemoryStore {
     fleet: fleet::MemoryFleetState,
     exceptions: exceptions::MemoryExceptionsState,
     alerts: alerts::MemoryAlertsState,
+    enrollment: enrollment::MemoryEnrollmentState,
 }
 
 #[derive(Debug, Clone)]
@@ -447,6 +450,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/ca.pem", get(get_ca_pem))
         .route("/api/v1/policy-keys", get(get_policy_keys))
         .route("/api/v1/enroll/csr", post(enroll_csr))
+        .route("/api/v1/enroll/code", post(enrollment::enroll_with_code))
         .route("/api/v1/enroll/renew", post(renew_cert))
         .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
         .route(
@@ -611,6 +615,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/reports/questionnaire",
             get(reports::get_insurance_questionnaire),
+        )
+        .route(
+            "/api/v1/enrollment-codes",
+            get(enrollment::list_enrollment_codes).post(enrollment::create_enrollment_code),
+        )
+        .route(
+            "/api/v1/enrollment-codes/{code_id}",
+            axum::routing::delete(enrollment::revoke_enrollment_code),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
