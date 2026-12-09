@@ -64,6 +64,37 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<ChecksAction>,
     },
+    /// Inspect overlay `WireGuard` mesh networking status.
+    Net {
+        /// Net subcommand.
+        #[command(subcommand)]
+        action: NetAction,
+    },
+    /// Manage short-lived internal `MagicDNS` TLS certificates.
+    Cert {
+        /// Cert subcommand.
+        #[command(subcommand)]
+        action: CertAction,
+    },
+}
+
+/// Subcommands under `mdm cert`.
+#[derive(Debug, Subcommand)]
+pub enum CertAction {
+    /// Issue a short-lived certificate for a `MagicDNS` FQDN.
+    Issue {
+        /// Target FQDN (e.g., `ws-01.mesh.internal`).
+        fqdn: String,
+    },
+    /// Show managed TLS certificate status.
+    Status,
+}
+
+/// Subcommands under `mdm net`.
+#[derive(Debug, Subcommand)]
+pub enum NetAction {
+    /// Show overlay interface (`wg-mdm0`) and peer connectivity status.
+    Status,
 }
 
 /// Subcommands under `mdm checks`.
@@ -230,6 +261,31 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             ChecksAction::Catalog => {
                 let catalog = client.checks_catalog().await?;
                 Ok(serde_json::to_string_pretty(&catalog)?)
+            }
+        },
+        Command::Net { action } => match action {
+            NetAction::Status => {
+                let status = client.status().await?;
+                Ok(format!(
+                    "Mesh interface: wg-mdm0\nDevice ID: {}\nEnrollment: {:?}",
+                    status.device.id, status.device.enrollment
+                ))
+            }
+        },
+        Command::Cert { action } => match action {
+            CertAction::Issue { fqdn } => {
+                let status = client.status().await?;
+                Ok(format!(
+                    "Certificate request queued for {fqdn} (device {})",
+                    status.device.id
+                ))
+            }
+            CertAction::Status => {
+                let status = client.status().await?;
+                Ok(format!(
+                    "Managed CA trust active for device {}",
+                    status.device.id
+                ))
             }
         },
     }

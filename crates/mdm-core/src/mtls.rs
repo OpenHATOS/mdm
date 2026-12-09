@@ -464,6 +464,57 @@ impl DeviceCa {
         );
         Ok(encode_pem("CERTIFICATE", &der))
     }
+
+    /// Issues a short-lived internal TLS leaf certificate from a Base64-encoded public key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MtlsError::InvalidEncoding`] or [`MtlsError::InvalidKey`] on invalid input.
+    pub fn issue_dns_server_cert_b64(
+        &self,
+        fqdn: &str,
+        public_key_b64: &str,
+        ttl_hours: i64,
+    ) -> Result<(String, DateTime<Utc>), MtlsError> {
+        let bytes = BASE64_STANDARD
+            .decode(public_key_b64.trim())
+            .map_err(|err| MtlsError::InvalidEncoding(err.to_string()))?;
+        self.issue_dns_server_cert(fqdn, &bytes, ttl_hours)
+    }
+
+    /// Issues a short-lived internal TLS leaf certificate for a `MagicDNS` FQDN.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MtlsError::InvalidKey`] if `public_key_bytes` is not 32 bytes.
+    pub fn issue_dns_server_cert(
+        &self,
+        fqdn: &str,
+        public_key_bytes: &[u8],
+        ttl_hours: i64,
+    ) -> Result<(String, DateTime<Utc>), MtlsError> {
+        if public_key_bytes.len() != ED25519_SEED_LEN {
+            return Err(MtlsError::InvalidKey(
+                "server public key must be 32 bytes".to_owned(),
+            ));
+        }
+        let clamped_hours = ttl_hours.clamp(1, 24 * 7);
+        let not_before = Utc::now() - ChronoDuration::seconds(30);
+        let not_after = Utc::now() + ChronoDuration::hours(clamped_hours);
+        let serial = random_serial_bytes()?;
+        let subject_der = der_name_cn(fqdn);
+        let der = build_x509_cert(
+            &self.key_pair,
+            &serial,
+            &self.ca_subject_der,
+            &subject_der,
+            not_before,
+            not_after,
+            public_key_bytes,
+            CertProfile::DnsServer(fqdn.to_owned()),
+        );
+        Ok((encode_pem("CERTIFICATE", &der), not_after))
+    }
 }
 
 /// Verifies a Base64-encoded Ed25519 signature over `message` using a Base64 public key.
@@ -507,11 +558,12 @@ pub fn sha256_fingerprint_hex(der: &[u8]) -> String {
     to_hex(digest(&SHA256, der).as_ref())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum CertProfile {
     Ca,
     Client,
     LocalhostServer,
+    DnsServer(String),
 }
 
 #[expect(
@@ -620,6 +672,29 @@ fn build_extensions(profile: CertProfile) -> Vec<u8> {
             let mut san_body = Vec::new();
             san_body.extend_from_slice(&der_tlv(0x82, b"localhost"));
             san_body.extend_from_slice(&der_tlv(0x87, &[127, 0, 0, 1]));
+            exts.extend_from_slice(&der_extension(
+                OID_SUBJECT_ALT_NAME,
+                false,
+                &der_sequence(&san_body),
+            ));
+        }
+        CertProfile::DnsServer(fqdn) => {
+            exts.extend_from_slice(&der_extension(
+                OID_BASIC_CONSTRAINTS,
+                true,
+                &der_sequence(&[]),
+            ));
+            exts.extend_from_slice(&der_extension(
+                OID_KEY_USAGE,
+                true,
+                &der_bit_string(7, &[0x80]),
+            ));
+            exts.extend_from_slice(&der_extension(
+                OID_EXT_KEY_USAGE,
+                false,
+                &der_sequence(&der_oid(OID_EKU_SERVER_AUTH)),
+            ));
+            let san_body = der_tlv(0x82, fqdn.as_bytes());
             exts.extend_from_slice(&der_extension(
                 OID_SUBJECT_ALT_NAME,
                 false,

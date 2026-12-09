@@ -6,6 +6,9 @@
         <NuxtLink to="/fleet" class="button-link">
           Fleet Ops (Groups, Rollouts &amp; Audit)
         </NuxtLink>
+        <NuxtLink to="/mesh" class="button-link">
+          Private Access Mesh
+        </NuxtLink>
         <label class="toggle">
           <input v-model="securityOnlyFilter" type="checkbox">
           Unapplied security patches only

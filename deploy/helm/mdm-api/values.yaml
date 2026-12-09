@@ -73,3 +73,8 @@ autoscaling:
 nodeSelector: {}
 tolerations: []
 affinity: {}
+
+relay:
+  enabled: false
+  replicas: 1
+  port: 3478

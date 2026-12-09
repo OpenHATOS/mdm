@@ -1179,6 +1179,9 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ("/api/v1/policy-keys", RouteZone::Device),
         ("/api/v1/enroll/csr", RouteZone::Device),
         ("/api/v1/enroll/code", RouteZone::Device),
+        ("/api/v1/mesh/register", RouteZone::Device),
+        ("/api/v1/mesh/map/{id}", RouteZone::Device),
+        ("/api/v1/mesh/certs", RouteZone::Device),
         ("/api/v1/enroll/renew", RouteZone::Device),
         ("/api/v1/devices/{id}/unenroll", RouteZone::Device),
         (
@@ -1233,5 +1236,11 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ("/api/v1/reports/questionnaire", RouteZone::Admin),
         ("/api/v1/enrollment-codes", RouteZone::Admin),
         ("/api/v1/enrollment-codes/{code_id}", RouteZone::Admin),
+        ("/api/v1/mesh/nodes", RouteZone::Admin),
+        ("/api/v1/mesh/nodes/{id}/approve-routes", RouteZone::Admin),
+        ("/api/v1/mesh/resources", RouteZone::Admin),
+        ("/api/v1/mesh/resources/{id}", RouteZone::Admin),
+        ("/api/v1/mesh/grants", RouteZone::Admin),
+        ("/api/v1/mesh/grants/{id}", RouteZone::Admin),
     ]
 }

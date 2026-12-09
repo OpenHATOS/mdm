@@ -22,6 +22,8 @@ pub mod guardrails;
 pub mod identity;
 pub mod integrity_provider;
 pub mod logging_time_provider;
+pub mod magicdns;
+pub mod mesh;
 pub mod network_provider;
 pub mod package_remediation;
 pub mod posture_provider;
