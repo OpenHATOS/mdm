@@ -1,27 +1,37 @@
 //! Shared domain models and declarative state types for `OpenHATOS` MDM.
 
+pub mod alerts;
 pub mod auth;
 pub mod builtin_packs;
 pub mod checks;
+pub mod commands;
+pub mod exceptions;
 pub mod firewall;
 pub mod firmware;
 pub mod flatpak;
+pub mod fleet;
 pub mod mtls;
 pub mod packages;
 pub mod policy;
 pub mod repo_audit;
+pub mod reports;
 pub mod storage;
 
+pub use alerts::*;
 pub use auth::*;
 pub use builtin_packs::*;
 pub use checks::*;
+pub use commands::*;
+pub use exceptions::*;
 pub use firewall::*;
 pub use firmware::*;
 pub use flatpak::*;
+pub use fleet::*;
 pub use mtls::*;
 pub use packages::*;
 pub use policy::*;
 pub use repo_audit::*;
+pub use reports::*;
 pub use storage::*;
 
 use chrono::{DateTime, Utc};
@@ -425,6 +435,9 @@ pub struct SyncResponse {
     /// Ed25519-signed policy bundle envelope for offline verification and replay protection.
     #[serde(default)]
     pub signed_bundle: Option<SignedPolicyBundle>,
+    /// Signed remote commands queued for execution by the device agent.
+    #[serde(default)]
+    pub pending_commands: Vec<SignedRemoteCommand>,
 }
 
 /// Classification of agent tamper or unauthorized unenrollment attempts.

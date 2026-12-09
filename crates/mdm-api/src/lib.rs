@@ -5,9 +5,14 @@
 //! and processing sync requests from `mdm-serviced`.
 
 pub mod admin_auth;
+mod alerts;
 mod checks_store;
+mod commands;
+mod exceptions;
+mod fleet;
 mod isolation;
 mod packs;
+mod reports;
 
 pub use admin_auth::{OidcConfig, RouteZone, ensure_bootstrap_token, route_classification};
 
@@ -126,6 +131,10 @@ struct MemoryStore {
     checks: checks_store::MemoryChecksState,
     packs: packs::MemoryPacksState,
     isolation: isolation::MemoryIsolationState,
+    commands: HashMap<DeviceId, Vec<mdm_core::SignedRemoteCommand>>,
+    fleet: fleet::MemoryFleetState,
+    exceptions: exceptions::MemoryExceptionsState,
+    alerts: alerts::MemoryAlertsState,
 }
 
 #[derive(Debug, Clone)]
@@ -440,6 +449,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/enroll/csr", post(enroll_csr))
         .route("/api/v1/enroll/renew", post(renew_cert))
         .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
+        .route(
+            "/api/v1/devices/{id}/commands/{cmd_id}/result",
+            post(commands::report_command_result),
+        )
         .route("/api/v1/sync", post(sync_device));
 
     let auth_router = Router::new()
@@ -540,6 +553,64 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/devices/{id}/isolate/release",
             post(isolation::release_isolation),
+        )
+        .route(
+            "/api/v1/devices/{id}/commands",
+            post(commands::enqueue_device_command).get(commands::list_device_commands),
+        )
+        .route(
+            "/api/v1/groups",
+            get(fleet::list_groups).post(fleet::upsert_group),
+        )
+        .route(
+            "/api/v1/groups/{group_id}",
+            axum::routing::delete(fleet::delete_group),
+        )
+        .route(
+            "/api/v1/rollouts",
+            get(fleet::list_rollouts).post(fleet::create_rollout),
+        )
+        .route(
+            "/api/v1/rollouts/{rollout_id}/advance",
+            post(fleet::advance_rollout),
+        )
+        .route("/api/v1/audit", get(fleet::list_audit_events))
+        .route(
+            "/api/v1/audit/sinks",
+            get(fleet::list_audit_sinks).post(fleet::create_audit_sink),
+        )
+        .route(
+            "/api/v1/exceptions",
+            get(exceptions::list_exceptions).post(exceptions::create_exception),
+        )
+        .route(
+            "/api/v1/exceptions/expiring",
+            get(exceptions::get_expiring_exceptions),
+        )
+        .route(
+            "/api/v1/exceptions/{exception_id}",
+            axum::routing::delete(exceptions::delete_exception),
+        )
+        .route(
+            "/api/v1/alerts/channels",
+            get(alerts::list_channels).post(alerts::create_channel),
+        )
+        .route(
+            "/api/v1/alerts/channels/{channel_id}",
+            axum::routing::delete(alerts::delete_channel),
+        )
+        .route(
+            "/api/v1/alerts/channels/{channel_id}/test",
+            post(alerts::test_channel),
+        )
+        .route("/api/v1/alerts/deliveries", get(alerts::list_deliveries))
+        .route(
+            "/api/v1/reports/compliance",
+            get(reports::export_compliance_report),
+        )
+        .route(
+            "/api/v1/reports/questionnaire",
+            get(reports::get_insurance_questionnaire),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1133,6 +1204,10 @@ async fn get_recovery_key_audit(
     Ok(Json(events))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Syncs posture, checks, exceptions, group inheritance, commands, and non-blocking alerts"
+)]
 async fn sync_device(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1181,8 +1256,18 @@ async fn sync_device(
         DeviceStore::Memory(mem) => mem.read().await.checks.catalog.clone(),
         DeviceStore::Postgres(_) => std::collections::BTreeMap::new(),
     };
-    let (computed_state, _) =
-        checks_store::score_device_results(&check_results, &catalog_snapshot, synced_at, synced_at);
+    let excepted_ids: std::collections::BTreeSet<mdm_core::CheckId> =
+        exceptions::active_excepted_map_for_device(&state.store, req.device_id, synced_at)
+            .await?
+            .into_keys()
+            .collect();
+    let (computed_state, _) = checks_store::score_device_results(
+        &check_results,
+        &catalog_snapshot,
+        &excepted_ids,
+        synced_at,
+        synced_at,
+    );
     status.state = computed_state;
     status.compliant = computed_state == mdm_core::DeviceState::Compliant;
     let incoming_tamper_events = req.tamper_events;
@@ -1208,15 +1293,51 @@ async fn sync_device(
 
     if !incoming_tamper_events.is_empty() {
         record_tamper_events(&state.store, req.device_id, &incoming_tamper_events).await?;
+        alerts::dispatch_alert_background(
+            state.store.clone(),
+            state.escrow_master_key,
+            mdm_core::AlertPayload {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                event_kind: mdm_core::AlertEventKind::TamperEvent,
+                title: "Tamper event reported".to_owned(),
+                message: format!(
+                    "Device {} reported {} tamper event(s)",
+                    req.device_id,
+                    incoming_tamper_events.len()
+                ),
+                device_id: Some(req.device_id),
+                dedup_key: format!("tamper:{}", req.device_id),
+                occurred_at: synced_at,
+            },
+        );
     }
 
+    if computed_state == mdm_core::DeviceState::NonCompliant {
+        alerts::dispatch_alert_background(
+            state.store.clone(),
+            state.escrow_master_key,
+            mdm_core::AlertPayload {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                event_kind: mdm_core::AlertEventKind::DeviceNonCompliantOrStale,
+                title: "Device non-compliant".to_owned(),
+                message: format!("Device {} transitioned to non_compliant", req.device_id),
+                device_id: Some(req.device_id),
+                dedup_key: format!("non_compliant:{}", req.device_id),
+                occurred_at: synced_at,
+            },
+        );
+    }
+
+    let spec = fleet::apply_group_inheritance(&state.store, req.device_id, &spec).await?;
     let bundle = sign_device_bundle(&state, req.device_id, sequence, synced_at, &spec).await?;
+    let pending_commands = commands::load_pending_commands(&state.store, req.device_id).await?;
 
     Ok(Json(SyncResponse {
         enrollment,
         spec,
         synced_at,
         signed_bundle: Some(bundle),
+        pending_commands,
     }))
 }
 
@@ -2439,7 +2560,7 @@ mod tests {
         assert!(keyring.verify(&bundle, device_id, 0, Utc::now()).is_ok());
     }
 
-    fn build_test_sync_req(device_id: DeviceId, hostname: &str) -> SyncRequest {
+    pub(crate) fn build_test_sync_req(device_id: DeviceId, hostname: &str) -> SyncRequest {
         SyncRequest {
             device_id,
             hostname: hostname.to_owned(),
@@ -2469,7 +2590,7 @@ mod tests {
         }
     }
 
-    async fn register_test_device(app: &Router, device_id: DeviceId, hostname: &str) {
+    pub(crate) async fn register_test_device(app: &Router, device_id: DeviceId, hostname: &str) {
         let sync_req = build_test_sync_req(device_id, hostname);
         let resp = app
             .clone()
@@ -2923,7 +3044,7 @@ mod tests {
         assert_eq!(events[0].reason, "INC-4521 laptop unlock");
     }
 
-    async fn create_test_admin_session(
+    pub(crate) async fn create_test_admin_session(
         state: &AppState,
         role: mdm_core::AdminRole,
     ) -> (String, String) {

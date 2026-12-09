@@ -272,6 +272,13 @@ impl PolicySigningKey {
         }
     }
 
+    /// Signs arbitrary canonical payload bytes and returns Base64 Ed25519 signature.
+    #[must_use]
+    pub fn sign_raw(&self, payload_bytes: &[u8]) -> String {
+        let message = build_signed_message(payload_bytes);
+        BASE64_STANDARD.encode(self.key_pair.sign(&message).as_ref())
+    }
+
     /// Signs a [`PolicyBundlePayload`] and produces a [`SignedPolicyBundle`].
     ///
     /// # Errors
@@ -348,6 +355,31 @@ impl PolicyKeyRing {
                 public_key_b64: BASE64_STANDARD.encode(bytes),
             })
             .collect()
+    }
+
+    /// Verifies a raw Base64 Ed25519 signature produced by [`PolicySigningKey::sign_raw`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyBundleError::UnknownKeyId`], [`PolicyBundleError::InvalidEncoding`], or
+    /// [`PolicyBundleError::InvalidSignature`] if verification fails.
+    pub fn verify_raw(
+        &self,
+        key_id: &str,
+        payload_bytes: &[u8],
+        signature_b64: &str,
+    ) -> Result<(), PolicyBundleError> {
+        let Some(pubkey_bytes) = self.keys.get(key_id) else {
+            return Err(PolicyBundleError::UnknownKeyId(key_id.to_owned()));
+        };
+        let signature_bytes = BASE64_STANDARD
+            .decode(signature_b64.trim())
+            .map_err(|_| PolicyBundleError::InvalidEncoding("signature_b64".to_owned()))?;
+        let message = build_signed_message(payload_bytes);
+        let public_key = UnparsedPublicKey::new(&ED25519, pubkey_bytes);
+        public_key
+            .verify(&message, &signature_bytes)
+            .map_err(|_| PolicyBundleError::InvalidSignature)
     }
 
     /// Verifies a [`SignedPolicyBundle`] against trusted keys, device binding, sequence
@@ -650,6 +682,7 @@ mod tests {
             confirmed: false,
             opt_in_fix: false,
             settings_key: None,
+            excepted_until: None,
         });
         bundle.payload_b64 =
             BASE64_STANDARD.encode(serde_json::to_vec(&altered).expect("serialize"));
