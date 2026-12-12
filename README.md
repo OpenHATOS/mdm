@@ -10,6 +10,11 @@
 [![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0%20%7C%20AGPL--3.0-green.svg)](LICENSE)
 
+> [!IMPORTANT]
+> OpenHATOS MDM is now part of [Zorva](https://github.com/OpenHATOS/zorva).
+> For current installation and usage instructions, see the
+> [Zorva documentation](https://openhatos.github.io/zorva/).
+
 OpenHATOS MDM helps households and small businesses keep Fedora workstations encrypted, patched, and securely configured with clear check packs and guided fixes.
 
 <p align="center">
